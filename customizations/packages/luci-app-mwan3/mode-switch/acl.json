@@ -1,0 +1,37 @@
+{
+    "luci-app-mwan3-mode": {
+        "description": "Grant access to mwan3 mode switching",
+
+        "read": {
+            "file": {
+                "/usr/sbin/mwan3-mode status": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        },
+
+        "write": {
+            "file": {
+                "/usr/sbin/mwan3-mode failover": [
+                    "exec"
+                ],
+
+                "/usr/sbin/mwan3-mode balance": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        }
+    }
+}

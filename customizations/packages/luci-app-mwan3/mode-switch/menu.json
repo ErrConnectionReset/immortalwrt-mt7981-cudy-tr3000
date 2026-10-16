@@ -1,0 +1,15 @@
+{
+    "admin/network/mwan3/mode": {
+        "title": "Mode Switch",
+        "order": 110,
+        "action": {
+            "type": "view",
+            "path": "mwan3/network/mode"
+        },
+        "depends": {
+            "acl": [
+                "luci-app-mwan3-mode"
+            ]
+        }
+    }
+}

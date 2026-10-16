@@ -1,0 +1,49 @@
+{
+    "luci-app-mwan3-service": {
+        "description": "Grant access to mwan3 service control",
+
+        "read": {
+            "file": {
+                "/usr/sbin/mwan3-service-control status": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        },
+
+        "write": {
+            "file": {
+                "/usr/sbin/mwan3-service-control enable": [
+                    "exec"
+                ],
+
+                "/usr/sbin/mwan3-service-control disable": [
+                    "exec"
+                ],
+
+                "/usr/sbin/mwan3-service-control start": [
+                    "exec"
+                ],
+
+                "/usr/sbin/mwan3-service-control stop": [
+                    "exec"
+                ],
+
+                "/usr/sbin/mwan3-service-control restart": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        }
+    }
+}

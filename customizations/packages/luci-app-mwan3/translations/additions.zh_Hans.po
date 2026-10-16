@@ -1,0 +1,216 @@
+msgid "Mode Switch"
+msgstr "模式切换"
+
+msgid "MultiWAN Manager - Mode Switch"
+msgstr "MultiWAN 管理器 - 模式切换"
+
+msgid "MultiWAN mode"
+msgstr "MultiWAN 模式"
+
+msgid "Current mode"
+msgstr "当前模式"
+
+msgid "Failover"
+msgstr "故障转移"
+
+msgid "Load Balancing"
+msgstr "负载均衡"
+
+msgid "Mixed / Custom"
+msgstr "混合 / 自定义"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Applying"
+msgstr "正在应用"
+
+msgid "Applied"
+msgstr "已应用"
+
+msgid "Notice"
+msgstr "提示"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Applying %s ..."
+msgstr "正在应用 %s……"
+
+msgid "Switched to %s."
+msgstr "已切换到 %s。"
+
+msgid "Re-applied %s."
+msgstr "已重新应用 %s。"
+
+msgid "Failed to switch to %s."
+msgstr "切换到 %s 失败。"
+
+msgid "No mode change to apply."
+msgstr "没有需要应用的模式变更。"
+
+msgid "Unknown error"
+msgstr "未知错误"
+
+msgid "Switch between the predefined failover and load-balancing policies."
+msgstr "在预设的故障转移和负载均衡策略之间快速切换。"
+
+msgid "Wired WAN is preferred. USB WAN takes over when the wired WAN fails."
+msgstr "优先使用有线 WAN；有线 WAN 故障后由 USB WAN 接管。"
+
+msgid "WAN and USB WAN are used together for connection distribution with the configured 3:1 weight."
+msgstr "WAN 与 USB WAN 同时参与连接分流，并按照预设的 3:1 权重分配。"
+
+msgid "Applying updates the IPv4 default rule, HTTPS sticky rule and the configured IPv6 default rule."
+msgstr "应用时会同时更新 IPv4 默认规则、HTTPS Sticky 规则以及已配置的 IPv6 默认规则。"
+
+msgid "Unconfigured"
+msgstr "未配置"
+
+msgid "Ready"
+msgstr "就绪"
+
+msgid "Unavailable"
+msgstr "不可用"
+
+msgid "Detected mapping"
+msgstr "检测到的模式映射"
+
+msgid "Default rule"
+msgstr "默认规则"
+
+msgid "Failover policy"
+msgstr "故障转移策略"
+
+msgid "Load-balancing policy"
+msgstr "负载均衡策略"
+
+msgid "Sticky follower rules"
+msgstr "联动 Sticky 规则"
+
+msgid "No default rule detected"
+msgstr "未检测到默认规则"
+
+msgid "Multiple default rules detected"
+msgstr "检测到多个默认规则"
+
+msgid "No compatible policy pair detected"
+msgstr "未检测到兼容的策略组合"
+
+msgid "Multiple compatible policy pairs detected"
+msgstr "检测到多个兼容的策略组合"
+
+msgid "The mwan3 backend is not available."
+msgstr "mwan3 后端当前不可用。"
+
+msgid "Mode switching is unavailable until a safe mapping can be detected."
+msgstr "在检测到安全且唯一的模式映射之前，模式切换不可用。"
+
+msgid "Only one address family has a safe mapping. The other family will be left unchanged."
+msgstr "目前只有一种地址族具有安全的模式映射；另一种地址族将保持不变。"
+
+msgid "mwan3 is stopped. Applying a mode will save the configuration without starting the service."
+msgstr "mwan3 当前已停止；应用模式只会保存配置，不会启动服务。"
+
+msgid "Automatically detect compatible failover and load-balancing policies and switch the default routing mode safely."
+msgstr "自动检测兼容的故障转移与负载均衡策略，并安全切换默认路由模式。"
+
+msgid "Only automatically detected default rules and coupled sticky rules are changed. Other custom rules are left untouched."
+msgstr "只修改自动识别出的默认规则及与其联动的 Sticky 规则；其他自定义规则保持不变。"
+
+msgid "Select a target mode first."
+msgstr "请先选择目标模式。"
+
+msgid "Switched to %s. mwan3 remains stopped."
+msgstr "已切换到 %s；mwan3 仍保持停止状态。"
+
+msgid "Service Control"
+msgstr "服务控制"
+
+msgid "MultiWAN Manager - Service Control"
+msgstr "MultiWAN 管理器 - 服务控制"
+
+msgid "Boot autostart"
+msgstr "开机自启动"
+
+msgid "Current runtime state"
+msgstr "当前运行状态"
+
+msgid "Current status:"
+msgstr "当前状态："
+
+msgid "mwan3 boot autostart"
+msgstr "mwan3 开机自启动"
+
+msgid "Enable at boot"
+msgstr "开机自启动"
+
+msgid "Disable at boot"
+msgstr "不开机自启动"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Enabled at boot"
+msgstr "开机自启动"
+
+msgid "Disabled at boot"
+msgstr "不开机自启动"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Restart"
+msgstr "重启"
+
+msgid "mwan3 is not available."
+msgstr "mwan3 当前不可用。"
+
+msgid "Unknown boot state."
+msgstr "无法确定目标启动状态。"
+
+msgid "No boot setting change to apply."
+msgstr "开机自启动设置没有变化。"
+
+msgid "Applying boot setting..."
+msgstr "正在应用开机自启动设置……"
+
+msgid "Failed to change the boot setting."
+msgstr "修改开机自启动设置失败。"
+
+msgid "Boot setting changed to "
+msgstr "已设置为"
+
+msgid "failed."
+msgstr "失败。"
+
+msgid "mwan3 started."
+msgstr "mwan3 已启动。"
+
+msgid "mwan3 stopped."
+msgstr "mwan3 已停止。"
+
+msgid "mwan3 restarted."
+msgstr "mwan3 已重启。"
+
+msgid "Control mwan3 boot-time autostart and its current runtime state. Boot settings are applied with Save & Apply; Start, Stop and Restart take effect immediately."
+msgstr "控制 mwan3 的开机自启动与当前运行状态。开机自启动设置在“保存并应用”后生效；启动、停止、重启会立即执行。"
+
+msgid "This setting only controls whether mwan3 starts automatically on the next boot. It does not start or stop the service in the current session."
+msgstr "这里只控制下一次开机是否自动启动 mwan3，不会自动停止或启动当前会话中的 mwan3。"
+
+msgid "Stop only affects the current session. If boot autostart remains enabled, mwan3 will start again after the router is rebooted."
+msgstr "“停止”只影响本次运行；如果仍启用了开机自启动，下次重启路由器时 mwan3 仍会自动启动。"
+
