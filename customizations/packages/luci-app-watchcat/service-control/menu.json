@@ -1,0 +1,15 @@
+{
+    "admin/services/watchcat/service": {
+        "title": "Service Control",
+        "order": 120,
+        "action": {
+            "type": "view",
+            "path": "watchcat/service-control"
+        },
+        "depends": {
+            "acl": [
+                "luci-app-watchcat-service"
+            ]
+        }
+    }
+}

@@ -1,0 +1,113 @@
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Applying"
+msgstr "正在应用"
+
+msgid "Applied"
+msgstr "已应用"
+
+msgid "Notice"
+msgstr "提示"
+
+msgid "Error"
+msgstr "错误"
+
+msgid "Unknown error"
+msgstr "未知错误"
+
+msgid "Unavailable"
+msgstr "不可用"
+
+msgid "Service Control"
+msgstr "服务控制"
+
+msgid "Watchcat - Service Control"
+msgstr "Watchcat - 服务控制"
+
+msgid "Boot autostart"
+msgstr "开机自启动"
+
+msgid "Current runtime state"
+msgstr "当前运行状态"
+
+msgid "Current status:"
+msgstr "当前状态："
+
+msgid "watchcat boot autostart"
+msgstr "Watchcat 开机自启动"
+
+msgid "Enable at boot"
+msgstr "开机自启动"
+
+msgid "Disable at boot"
+msgstr "不开机自启动"
+
+msgid "Enabled"
+msgstr "已启用"
+
+msgid "Disabled"
+msgstr "已禁用"
+
+msgid "Enabled at boot"
+msgstr "开机自启动"
+
+msgid "Disabled at boot"
+msgstr "不开机自启动"
+
+msgid "Running"
+msgstr "运行中"
+
+msgid "Stopped"
+msgstr "已停止"
+
+msgid "Start"
+msgstr "启动"
+
+msgid "Stop"
+msgstr "停止"
+
+msgid "Restart"
+msgstr "重启"
+
+msgid "watchcat is not available."
+msgstr "Watchcat 当前不可用。"
+
+msgid "Unknown boot state."
+msgstr "无法确定目标启动状态。"
+
+msgid "No boot setting change to apply."
+msgstr "开机自启动设置没有变化。"
+
+msgid "Applying boot setting..."
+msgstr "正在应用开机自启动设置……"
+
+msgid "Failed to change the boot setting."
+msgstr "修改开机自启动设置失败。"
+
+msgid "Boot setting changed to "
+msgstr "已设置为"
+
+msgid "failed."
+msgstr "失败。"
+
+msgid "watchcat started."
+msgstr "Watchcat 已启动。"
+
+msgid "watchcat stopped."
+msgstr "Watchcat 已停止。"
+
+msgid "watchcat restarted."
+msgstr "Watchcat 已重启。"
+
+msgid "Control watchcat boot-time autostart and its current runtime state. Boot settings are applied with Save & Apply; Start, Stop and Restart take effect immediately."
+msgstr "控制 Watchcat 的开机自启动与当前运行状态。开机自启动设置在“保存并应用”后生效；启动、停止、重启会立即执行。"
+
+msgid "This setting only controls whether watchcat starts automatically on the next boot. It does not start or stop the service in the current session."
+msgstr "这里只控制下一次开机是否自动启动 Watchcat，不会自动停止或启动当前会话中的 Watchcat。"
+
+msgid "Stop only affects the current session. If boot autostart remains enabled, watchcat will start again after the router is rebooted."
+msgstr "“停止”只影响本次运行；如果仍启用了开机自启动，下次重启路由器时 Watchcat 仍会自动启动。"
+
+msgid "Settings"
+msgstr "设置"

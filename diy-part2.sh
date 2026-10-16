@@ -33,6 +33,7 @@ for MODULE in \
     packages/luci-app-openclash/apply.sh \
     firmware/usb-tether/install-nat66.sh \
     packages/luci-app-mwan3/apply.sh \
+    packages/luci-app-watchcat/apply.sh \
     firmware/usb-tether/apply.sh
 do
     bash "$CUSTOMIZATIONS_DIR/$MODULE" || exit $?

@@ -1,0 +1,49 @@
+{
+    "luci-app-watchcat-service": {
+        "description": "Grant access to watchcat service control",
+
+        "read": {
+            "file": {
+                "/usr/sbin/watchcat-service-control status": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        },
+
+        "write": {
+            "file": {
+                "/usr/sbin/watchcat-service-control enable": [
+                    "exec"
+                ],
+
+                "/usr/sbin/watchcat-service-control disable": [
+                    "exec"
+                ],
+
+                "/usr/sbin/watchcat-service-control start": [
+                    "exec"
+                ],
+
+                "/usr/sbin/watchcat-service-control stop": [
+                    "exec"
+                ],
+
+                "/usr/sbin/watchcat-service-control restart": [
+                    "exec"
+                ]
+            },
+
+            "ubus": {
+                "file": [
+                    "exec"
+                ]
+            }
+        }
+    }
+}
