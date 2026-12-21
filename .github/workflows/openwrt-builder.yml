@@ -238,6 +238,16 @@ jobs:
 
           echo "sha=$BUILD_REPO_SHA" >> "$GITHUB_OUTPUT"
 
+      # 在长时间编译前固定构建提交。预留失败时仍先生成 Artifacts，发布前再试一次。
+      - name: 🏷️ Reserve Release tag
+        id: reserve
+        if: env.UPLOAD_RELEASE == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_REPO_SHA: ${{ steps.build_revision.outputs.sha }}
+        run: bash .github/release-tag.sh reserve
+
       - name: 📥 Receive current Menuconfig config
         if: needs.menuconfig.result == 'success' && needs.menuconfig.outputs.should_build == 'true'
         uses: actions/download-artifact@v7
@@ -615,21 +625,24 @@ jobs:
           name: ImmortalWrt_Combined_${{ env.DEVICE_INPUT }}_${{ env.REPO_BRANCH }}
           path: ${{ github.workspace }}/firmware_collection/*
 
+      - name: 🏷️ Retry Release tag reservation
+        id: retry_tag
+        if: steps.compile.outputs.status == 'success' && steps.reserve.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_REPO_SHA: ${{ steps.build_revision.outputs.sha }}
+        run: bash .github/release-tag.sh reserve
+
       - name: 📌 Generate Release Tag & Config Changelog
         id: tag
         if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_REPO_SHA: ${{ steps.build_revision.outputs.sha }}
+          RELEASE_TAG: ${{ steps.retry_tag.outputs.release_tag || steps.reserve.outputs.release_tag }}
         shell: bash
         run: |
-          # ============================================================
-          # 1. Generate Release tag
-          #    Format: ImmortalWrt-YYYYMMDD-HHMM
-          # ============================================================
-          BUILD_TIME="$(date +"%Y%m%d-%H%M%S")"
-          RELEASE_TAG="ImmortalWrt-${BUILD_TIME}"
-
+          # 1. 使用预留的精确标签，保留原有输出供上传步骤使用。
           echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
           echo "============================================================"
@@ -671,12 +684,14 @@ jobs:
           # ============================================================
           # 3. Find previous ImmortalWrt Release
           # ============================================================
+          # 重试时排除本次发布和未发布草稿，仍兼容旧格式标签和预发布版本。
           PREV_TAG="$(
               gh release list \
                   --limit 100 \
+                  --exclude-drafts \
                   --json tagName \
-                  --jq '[.[] | select(.tagName | startswith("ImmortalWrt-"))][0].tagName // ""' \
-                  2>/dev/null || true
+                  --jq '.[].tagName | select(startswith("ImmortalWrt-"))' \
+                  2>/dev/null | awk -v current="$RELEASE_TAG" '$0 != current && !found {print; found=1}' || true
           )"
 
           if [ -n "$PREV_TAG" ]; then
@@ -1040,7 +1055,15 @@ jobs:
 
           echo "status=success" >> "$GITHUB_OUTPUT"
 
+      - name: 🔎 Verify Release tag before upload
+        if: steps.tag.outputs.status == 'success'
+        env:
+          BUILD_REPO_SHA: ${{ steps.build_revision.outputs.sha }}
+          RELEASE_TAG: ${{ steps.tag.outputs.release_tag }}
+        run: bash .github/release-tag.sh verify
+
       - name: 📤 Upload to Release
+        id: publish
         uses: softprops/action-gh-release@v3
         if: steps.tag.outputs.status == 'success'
         with:
@@ -1049,6 +1072,19 @@ jobs:
           body_path: ${{ github.workspace }}/release.txt
           prerelease: ${{ env.PRERELEASE == 'true' }}
           files: ${{ github.workspace }}/firmware_collection/*
+
+      # 编译失败、取消或上传失败时只清理本次新建的空标签，不能清理复用的标签。
+      - name: 🧹 Clean up unpublished Release tag
+        if: >-
+          always() && steps.publish.outcome != 'success' &&
+          (steps.reserve.outputs.created == 'true' || steps.retry_tag.outputs.created == 'true')
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_REPO_SHA: ${{ steps.build_revision.outputs.sha }}
+          RELEASE_TAG: ${{ steps.retry_tag.outputs.release_tag || steps.reserve.outputs.release_tag }}
+        run: bash .github/release-tag.sh cleanup
 
       - name: 🚧 Delete old workflow runs
         uses: Mattraks/delete-workflow-runs@v2

@@ -1,3 +1,4 @@
 diy-part1.sh text eol=lf
 diy-part2.sh text eol=lf
 customizations/** text eol=lf
+.github/release-tag.sh text eol=lf
