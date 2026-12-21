@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 def counters():
@@ -57,6 +58,33 @@ def duration(seconds):
     return f"{minutes // 60:02}:{minutes % 60:02}:{sec:02}"
 
 
+def stages(start, end):
+    # 只读当前轮次内更新的上游完成标记，不拆分 make，也不把共享目录的旧标记算入本轮。
+    # 相邻标记的间隔包含其他并行任务，增量构建缺少标记时不推算该阶段耗时。
+    stamps = [
+        ("主机工具", "host/stamp/.tools_compile*"),
+        ("工具链", "toolchain-*/stamp/.toolchain_compile"),
+        ("目标编译", "target-*/stamp/.target_compile"),
+        ("软件包编译", "target-*/stamp/.package_compile"),
+        ("软件包安装", "target-*/stamp/.package_install"),
+        ("镜像生成", "target-*/stamp/.target_install"),
+    ]
+    points = []
+    for name, pattern in stamps:
+        times = [p.stat().st_mtime for p in Path("staging_dir").glob(pattern)]
+        current = [t for t in times if start <= t <= end]
+        if current:
+            points.append((max(current), name))
+    if not points:
+        return "本轮未检测到新的阶段完成标记。"
+    previous = start
+    rows = []
+    for stamp, name in sorted(points):
+        rows.append(f"{name} +{duration(round(stamp - previous))}")
+        previous = stamp
+    return "编译阶段标记间隔（估算，含并行任务）：" + " → ".join(rows)
+
+
 def main():
     path = Path(os.environ["RUNNER_TEMP"]) / "build-metrics.json"
     if sys.argv[1] == "start":
@@ -65,6 +93,9 @@ def main():
         return
 
     device, download, parallel, retry, status = sys.argv[2:]
+    end = time.time()
+    start = Path(os.environ["RUNNER_TEMP"]) / "mtwifi-start"
+    timeline = stages(start.stat().st_mtime, end) if start.exists() else ""
     before = json.loads(path.read_text())
     after = snapshot()
     report = f"""### ⏱️ {device} 构建统计（{status}）
@@ -74,6 +105,8 @@ def main():
 | {duration(download)} | {duration(parallel)} | {duration(retry)} | {before['dl']} → {after['dl']} | {before['cache']} → {after['cache']} |
 
 本轮 ccache：{usage(before['stats'], after['stats'])}
+
+{timeline}
 """
     print(report)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

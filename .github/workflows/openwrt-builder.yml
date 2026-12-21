@@ -283,11 +283,48 @@ jobs:
           fi
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
-          # 保持原组合缓存路径、顺序、主键和回退前缀，继续复用已有缓存。
+      - name: 🔑 Prepare cache keys
+        id: keys
+        shell: bash
+        run: |
+          # 同一上游和分支共享缓存，隔离自定义仓库。只计算本次实际选择的配置。
+          repo=$(printf '%s' "${REPO_URL%.git}" | sha256sum | cut -c1-16)
+          scope="${{ runner.os }}-openwrt-$repo-$REPO_BRANCH"
+          case "$DEVICE_INPUT" in
+            256M) files=(config/256m.config) ;;
+            128M) files=(config/128m.config) ;;
+            128M-Ubootmod) files=(config/128muboot.config) ;;
+            *) files=(config/*.config) ;;
+          esac
+          config=$(sha256sum "${files[@]}" | sha256sum | cut -c1-16)
+          # GitHub 缓存不可覆盖。上游、配置变化时刷新，按周吸收独立更新的 feeds。
+          echo "cc=$scope-cc-" >> "$GITHUB_OUTPUT"
+          upstream=$(git -C openwrt rev-parse HEAD)
+          echo "revision=$upstream-$config-$(date +%G%V)" >> "$GITHUB_OUTPUT"
+          echo "dl=$scope-dl-" >> "$GITHUB_OUTPUT"
           date +%s > "$RUNNER_TEMP/cache-restore-start"
 
-      - name: ⚙️ Setup ccache & DL cache
-        id: restore_cache
+      - name: ⚙️ Restore compiler cache
+        id: cc
+        uses: actions/cache/restore@v5
+        with:
+          path: /workdir/.ccache
+          key: ${{ steps.keys.outputs.cc }}${{ steps.keys.outputs.revision }}
+          restore-keys: ${{ steps.keys.outputs.cc }}
+
+      # 下载清单在 make 完成后才确定，恢复时按前缀取最新快照。
+      - name: 📥 Restore download cache
+        id: dl
+        uses: actions/cache/restore@v5
+        with:
+          path: /workdir/openwrt/dl
+          key: ${{ steps.keys.outputs.dl }}latest
+          restore-keys: ${{ steps.keys.outputs.dl }}
+
+      # 两类均未命中才迁移旧组合缓存，保持原路径及顺序，避免覆盖已恢复的新缓存。
+      - name: 📦 Restore legacy combined cache
+        id: legacy
+        if: steps.cc.outputs.cache-matched-key == '' && steps.dl.outputs.cache-matched-key == '' && (env.REPO_URL == 'https://github.com/padavanonly/immortalwrt-mt798x-6.6' || env.REPO_URL == 'https://github.com/padavanonly/immortalwrt-mt798x-6.6.git')
         uses: actions/cache/restore@v5
         with:
           path: |
@@ -299,8 +336,10 @@ jobs:
 
       - name: 🔧 Configure ccache
         env:
-          PRIMARY_KEY: ${{ steps.restore_cache.outputs.cache-primary-key }}
-          MATCHED_KEY: ${{ steps.restore_cache.outputs.cache-matched-key }}
+          PRIMARY_KEY: ${{ steps.cc.outputs.cache-primary-key }}
+          MATCHED_KEY: ${{ steps.cc.outputs.cache-matched-key }}
+          DL_KEY: ${{ steps.dl.outputs.cache-matched-key }}
+          LEGACY_KEY: ${{ steps.legacy.outputs.cache-matched-key }}
         run: |
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/cache-restore-start") ))
           if [ -z "$PRIMARY_KEY" ]; then
@@ -315,9 +354,11 @@ jobs:
           {
             echo "### ⚙️ 构建缓存与运行环境"
             echo
-            echo "- 组合缓存恢复：$hit（约 ${elapsed}s）"
-            echo "- 请求键：\`$PRIMARY_KEY\`"
-            echo "- 恢复键：\`${MATCHED_KEY:-无}\`"
+            echo "- 缓存恢复总耗时约 ${elapsed}s，编译缓存：$hit"
+            echo "- 编译请求键：\`$PRIMARY_KEY\`"
+            echo "- 编译恢复键：\`${MATCHED_KEY:-无}\`"
+            echo "- 下载恢复键（最新快照）：\`${DL_KEY:-无}\`"
+            echo "- 旧组合缓存迁移：\`${LEGACY_KEY:-无}\`"
             echo "- CPU：$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)，可用逻辑核心 $(nproc)"
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -662,27 +703,50 @@ jobs:
 
           echo "status=success" >> $GITHUB_OUTPUT
 
+      # 全部机型共用一份下载目录。只比较文件名与字节数，避免额外读完整个目录。
+      # 这里仅决定是否上传快照，源码完整性仍由 OpenWrt 自身校验。
+      - name: 🔎 Check download cache changes
+        id: dl_snapshot
+        continue-on-error: true
+        shell: bash
+        env:
+          PREFIX: ${{ steps.keys.outputs.dl }}
+          RESTORED: ${{ steps.dl.outputs.cache-matched-key }}
+        run: |
           date +%s > "$RUNNER_TEMP/cache-save-start"
+          cd /workdir/openwrt/dl
+          digest=$(find . -type f -printf '%P %s\0' | LC_ALL=C sort -z | sha256sum | cut -d ' ' -f1)
+          if [ "$PREFIX$digest" != "$RESTORED" ]; then
+            echo "key=$PREFIX$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "下载清单未变化，跳过重复保存。" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      # 全部机型共用一份缓存，收集完成后仅保存一次。精确命中时已有键不可覆盖。
-      # 保存失败或并发构建抢先写入均不阻断制品上传和 Release 发布。
-      - name: 💾 Save ccache & DL cache
-        id: save_cache
-        if: steps.compile.outputs.status == 'success' && steps.restore_cache.outputs.cache-hit != 'true' && steps.restore_cache.outputs.cache-primary-key != ''
+      # 编译和收集成功后分别保存，某一类失败或并发抢占不影响另一类及后续发布。
+      - name: 💾 Save compiler cache
+        id: save_cc
+        if: steps.compile.outputs.status == 'success' && steps.cc.outputs.cache-hit != 'true' && steps.cc.outputs.cache-primary-key != ''
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
-          path: |
-            /workdir/.ccache
-            /workdir/openwrt/dl
-          key: ${{ steps.restore_cache.outputs.cache-primary-key }}
+          path: /workdir/.ccache
+          key: ${{ steps.cc.outputs.cache-primary-key }}
+
+      - name: 💾 Save download cache
+        id: save_dl
+        if: steps.compile.outputs.status == 'success' && steps.dl_snapshot.outputs.key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: /workdir/openwrt/dl
+          key: ${{ steps.dl_snapshot.outputs.key }}
 
       - name: 📊 Report cache save time
-        if: steps.save_cache.outcome != 'skipped'
+        if: steps.save_cc.outcome != 'skipped' || steps.save_dl.outcome != 'skipped'
         continue-on-error: true
         run: |
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/cache-save-start") ))
-          echo "缓存保存步骤耗时约 ${elapsed}s，实际写入结果见 Save ccache & DL cache 日志。" >> "$GITHUB_STEP_SUMMARY"
+          echo "缓存保存约 ${elapsed}s。编译步骤 ${{ steps.save_cc.outcome }}，下载缓存步骤 ${{ steps.save_dl.outcome }}，实际写入结果见各步骤日志。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 🪄 Upload Binaries (Artifacts)
         uses: actions/upload-artifact@v6
