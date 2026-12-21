@@ -55,7 +55,10 @@ echo 1 > /sys/class/gpio/modem_power/value
 
 ## 第三方软件包
 
+- [Vantage](https://github.com/anothaDev/luci-theme-vantage) 主题和仪表盘使用同一正式版，三个机型均选入两者及各自的简中包。首启找不到主题时，依次尝试 Argon、Aurora、Material、OpenWrt 2020、OpenWrt 和 Bootstrap。
+  - 三个机型的 LuCI 首页顺序一致。默认打开 Vantage 仪表盘（0），未安装仪表盘或加载菜单时缺少关键文件则优先打开 QuickStart（1）。两者均未安装时，默认打开原生状态概览（10）。主题选择与首页选择互相独立。
 - [OpenClash](https://github.com/vernesong/OpenClash)
+  - 仅 256M 默认预装并独立导出 `openclash-core`，将 [Mihomo](https://github.com/MetaCubeX/mihomo) 正式版安装到 `/etc/openclash/core/clash_meta`。两个 128M 机型保留 OpenClash，可在 menuconfig 的 Network 下选入内核。单独导出的 LuCI IPK 不含内核。
 - [Bandix](https://github.com/timsaya/luci-app-bandix)
 - [luci-theme-aurora](https://github.com/eamonxg/luci-theme-aurora)
 - [luci-app-aurora-config](https://github.com/eamonxg/luci-app-aurora-config)
@@ -63,7 +66,7 @@ echo 1 > /sys/class/gpio/modem_power/value
 - luci-app-upnp
 - kmod-usb-net-cdc-ether
 - kmod-usb-net-rndis
-- kmod-mtd-rw
+- kmod-mtd-rw。三个机型在设备树中单独开放 FIP 写入，无需加载该模块。**写错 FIP 可能导致设备无法启动**，写入前请核对机型、分区布局并备份原分区。
 
 ---
 

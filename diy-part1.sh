@@ -554,3 +554,16 @@ git clone https://github.com/eamonxg/luci-theme-aurora package/luci-theme-aurora
 git clone https://github.com/eamonxg/luci-app-aurora-config package/luci-app-aurora-config
 git clone https://github.com/timsaya/luci-app-bandix package/luci-app-bandix
 git clone https://github.com/timsaya/openwrt-bandix package/openwrt-bandix
+
+# 主题和仪表盘使用同一正式版源码，各自的简中包由 LuCI 根据 po/zh_Hans 生成。
+VANTAGE_TMP="$(mktemp -d)" || exit 1
+git clone --depth 1 --branch v1.4.1 https://github.com/anothaDev/luci-theme-vantage.git "$VANTAGE_TMP" || exit 1
+[ "$(git -C "$VANTAGE_TMP" rev-parse HEAD)" = 94995f023d6551c921c34f977f588779fd4d7dde ] || {
+    echo "ERROR: Vantage release commit mismatch"
+    exit 1
+}
+cp -a "$VANTAGE_TMP/luci-theme-vantage" "$VANTAGE_TMP/luci-app-vantage" package/ || exit 1
+rm -rf "$VANTAGE_TMP"
+
+# 让 menuconfig 和正式编译都能选择独立的 OpenClash 内核包。
+cp -a "$GITHUB_WORKSPACE/package/openclash-core" package/ || exit 1

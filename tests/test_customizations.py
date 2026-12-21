@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +18,9 @@ def prepare_source(root, packages=True, upstream_translation=False):
     files = {
         "feeds/packages/lang/rust/Makefile": "ci-llvm=true\n",
         "include/image.mk": "IMG_PREFIX:=$(SUBTARGET)\n",
+        "target/linux/mediatek/dts/mt7981b-cudy-tr3000-v1.dtsi": (
+            'partition@0 { label = "BL2"; read-only; };\n'
+            'partition@3c0000 {\n label = "FIP";\n reg = <0x3c0000 0x0200000>;\n read-only;\n};\n'),
     }
     (root / "package").mkdir(parents=True)
     if packages:
@@ -39,8 +43,17 @@ def prepare_source(root, packages=True, upstream_translation=False):
 
 
 def run_entry(root, entry=None):
+    env = os.environ.copy()
+    if os.name == "nt":
+        # Git Bash 可能优先命中 Windows 商店的 python3 占位程序。
+        binary = root / "host-bin"
+        binary.mkdir(exist_ok=True)
+        (binary / "python3").write_text(
+            f'#!/bin/bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n',
+            encoding="utf-8", newline="\n")
+        env["PATH"] = str(binary) + os.pathsep + env["PATH"]
     return subprocess.run([BASH, str(entry or ROOT / "diy-part2.sh")], cwd=root,
-                          capture_output=True, encoding="utf-8", timeout=60)
+                          capture_output=True, encoding="utf-8", env=env, timeout=60)
 
 
 @unittest.skipUnless(BASH, "Bash is required to exercise source customizations")
@@ -91,6 +104,40 @@ class CustomizationTests(unittest.TestCase):
         self.assertIn("luci-app-mwan3 source not found", result.stdout)
         self.assertIn("libxcrypt Makefile not found", result.stdout)
         self.assertTrue((self.source / "files/etc/uci-defaults/98-usb-tether-failover").is_file())
+
+    def test_vantage_home_keeps_acl_and_other_routes(self):
+        prepare_source(self.source)
+        menu = self.source / "package/luci-app-vantage/root/usr/share/luci/menu.d/zz-luci-app-vantage.json"
+        menu.parent.mkdir(parents=True)
+        original = {
+            "admin/dashboard": {
+                "order": 1, "action": {"type": "view", "path": "vantage/overview"},
+                "depends": {"acl": ["luci-app-vantage"]},
+            },
+            "admin/status/dashboard": {"order": 2, "action": {"type": "view", "path": "dashboard/index"}},
+        }
+        menu.write_text(json.dumps(original), encoding="utf-8")
+        result = run_entry(self.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updated = json.loads(menu.read_text(encoding="utf-8"))
+        home = updated["admin/dashboard"]
+        self.assertEqual(home["order"], 0)
+        self.assertEqual(home["depends"]["acl"], ["luci-app-vantage"])
+        self.assertIn("/www/luci-static/resources/view/vantage/overview.js", home["depends"]["fs"])
+        self.assertIn("/usr/share/rpcd/ucode/luci.vantage", home["depends"]["fs"])
+        self.assertEqual(updated["admin/status/dashboard"], original["admin/status/dashboard"])
+
+    def test_only_known_fip_is_unlocked(self):
+        prepare_source(self.source)
+        dtsi = self.source / "target/linux/mediatek/dts/mt7981b-cudy-tr3000-v1.dtsi"
+        original = dtsi.read_text()
+        result = run_entry(self.source)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(dtsi.read_text(), original.replace("\n read-only;\n", "\n"))
+        changed = original.replace("0x0200000", "0x0100000")
+        dtsi.write_text(changed)
+        self.assertNotEqual(run_entry(self.source).returncode, 0)
+        self.assertEqual(dtsi.read_text(), changed)
 
     def test_unknown_openclash_layout_is_preserved(self):
         prepare_source(self.source)

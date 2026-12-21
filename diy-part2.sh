@@ -27,7 +27,9 @@ CUSTOMIZATIONS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/customiz
 for MODULE in \
     packages/rust/apply.sh \
     build/image-name.sh \
+    firmware/tr3000-fip/apply.sh \
     packages/base-files/apply.sh \
+    packages/luci-app-vantage/apply.sh \
     packages/libxcrypt/apply.sh \
     firmware/smart-drivedb/apply.sh \
     packages/luci-app-openclash/apply.sh \

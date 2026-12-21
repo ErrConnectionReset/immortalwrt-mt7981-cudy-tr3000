@@ -7,7 +7,8 @@ ASSET_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 # Set default LuCI theme with runtime fallback
 #
 # Priority:
-#   Argon
+#   Vantage
+#   -> Argon
 #   -> Aurora
 #   -> Material
 #   -> OpenWrt 2020
@@ -28,5 +29,5 @@ install -m 0644 "$ASSET_DIR/default-theme.sh" "$DEFAULT_THEME_SCRIPT" || exit 1
 chmod 0755 "$DEFAULT_THEME_SCRIPT"
 
 echo "Default LuCI theme fallback script installed:"
-echo "  Argon -> Aurora -> Material -> OpenWrt 2020 -> OpenWrt -> Bootstrap"
+echo "  Vantage -> Argon -> Aurora -> Material -> OpenWrt 2020 -> OpenWrt -> Bootstrap"
 

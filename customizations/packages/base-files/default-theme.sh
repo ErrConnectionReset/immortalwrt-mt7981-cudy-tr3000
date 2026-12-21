@@ -29,13 +29,15 @@ select_theme() {
     return 1
 }
 
-# Preferred theme
+# 原首选主题，保留作 Vantage 不可用时的第一候选。
+# select_theme "/luci-static/argon" "Argon" && exit 0
+
+# 首启优先使用 Vantage，缺少主题文件或 UCI 写入失败时沿用原降级顺序。
+select_theme "/luci-static/vantage" "Vantage" && exit 0
 select_theme "/luci-static/argon" "Argon" && exit 0
 
-# First fallback
 select_theme "/luci-static/aurora" "Aurora" && exit 0
 
-# Second fallback
 select_theme "/luci-static/material" "Material" && exit 0
 
 # Additional official fallback
