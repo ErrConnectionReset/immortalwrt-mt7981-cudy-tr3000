@@ -14,7 +14,7 @@
 # 0 = 关闭（默认），沿用上游 LAN 地址和 root 密码。
 # 1 = 开启，出厂 LAN 地址为 10.0.0.1，root 密码为 root。首次登录后请立即改密。
 # 具体设置见 customizations/firmware/factory-defaults/apply.sh。
-ENABLE_FACTORY_DEFAULTS=0
+ENABLE_FACTORY_DEFAULTS=1
 
 # Modify default theme
 #sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/Makefile
