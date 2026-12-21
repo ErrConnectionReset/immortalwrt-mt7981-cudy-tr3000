@@ -283,8 +283,12 @@ jobs:
           fi
           ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
 
+          # 保持原组合缓存路径、顺序、主键和回退前缀，继续复用已有缓存。
+          date +%s > "$RUNNER_TEMP/cache-restore-start"
+
       - name: ⚙️ Setup ccache & DL cache
-        uses: actions/cache@v5
+        id: restore_cache
+        uses: actions/cache/restore@v5
         with:
           path: |
             /workdir/.ccache
@@ -294,7 +298,29 @@ jobs:
             ${{ runner.os }}-openwrt-combined-${{ env.REPO_BRANCH }}-
 
       - name: 🔧 Configure ccache
+        env:
+          PRIMARY_KEY: ${{ steps.restore_cache.outputs.cache-primary-key }}
+          MATCHED_KEY: ${{ steps.restore_cache.outputs.cache-matched-key }}
         run: |
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/cache-restore-start") ))
+          if [ -z "$PRIMARY_KEY" ]; then
+            hit=缓存服务或请求键不可用
+          elif [ -z "$MATCHED_KEY" ]; then
+            hit=未命中
+          elif [ "$MATCHED_KEY" = "$PRIMARY_KEY" ]; then
+            hit="精确命中，跳过重复保存"
+          else
+            hit=前缀命中
+          fi
+          {
+            echo "### ⚙️ 构建缓存与运行环境"
+            echo
+            echo "- 组合缓存恢复：$hit（约 ${elapsed}s）"
+            echo "- 请求键：\`$PRIMARY_KEY\`"
+            echo "- 恢复键：\`${MATCHED_KEY:-无}\`"
+            echo "- CPU：$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)，可用逻辑核心 $(nproc)"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
           ccache --set-config=max_size=$CCACHE_MAXSIZE
           ccache --set-config=cache_dir=$CCACHE_DIR
           ccache --set-config=compression=true
@@ -378,6 +404,8 @@ jobs:
 
           cd /workdir/openwrt
 
+          # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
+          metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
           for DEV in $DEVICES; do
             echo "::group::🚀 Building $DEV"
             
@@ -395,16 +423,32 @@ jobs:
             
             # 4. 刷新配置并下载
             make defconfig
+            python3 "$metrics" start || echo "::warning::Cannot snapshot build cache"
+            started=$SECONDS
             make download -j$(nproc)
+            download_time=$((SECONDS - started))
             # 区分本轮新生成的清单和共享目录内已有的驱动记录。
             touch "$RUNNER_TEMP/mtwifi-start"
             
             # 5. 开始编译
             # 使用 ccache 加速，并保留 Toolchain
-            if ! make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
+            started=$SECONDS
+            retry_time=-
+            build_status=success
+            if make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
+              parallel_time=$((SECONDS - started))
+            else
+              parallel_time=$((SECONDS - started))
               echo "⚠️ Multi-threaded failed, retrying single-threaded..."
-              make -j1 V=s || exit 1
+              started=$SECONDS
+              make -j1 V=s || build_status=failed
+              retry_time=$((SECONDS - started))
             fi
+
+            # 单线程兜底失败时也先记录耗时，再按原逻辑终止构建。
+            python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
+              || echo "::warning::Cannot report build metrics for $DEV"
+            [ "$build_status" = success ] || exit 1
 
             echo "✅ $DEV build finished."
             df -hT /workdir
@@ -617,6 +661,28 @@ jobs:
               -exec cp -f {} "$GITHUB_WORKSPACE/firmware_collection/" \;
 
           echo "status=success" >> $GITHUB_OUTPUT
+
+          date +%s > "$RUNNER_TEMP/cache-save-start"
+
+      # 全部机型共用一份缓存，收集完成后仅保存一次。精确命中时已有键不可覆盖。
+      # 保存失败或并发构建抢先写入均不阻断制品上传和 Release 发布。
+      - name: 💾 Save ccache & DL cache
+        id: save_cache
+        if: steps.compile.outputs.status == 'success' && steps.restore_cache.outputs.cache-hit != 'true' && steps.restore_cache.outputs.cache-primary-key != ''
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            /workdir/.ccache
+            /workdir/openwrt/dl
+          key: ${{ steps.restore_cache.outputs.cache-primary-key }}
+
+      - name: 📊 Report cache save time
+        if: steps.save_cache.outcome != 'skipped'
+        continue-on-error: true
+        run: |
+          elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/cache-save-start") ))
+          echo "缓存保存步骤耗时约 ${elapsed}s，实际写入结果见 Save ccache & DL cache 日志。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 🪄 Upload Binaries (Artifacts)
         uses: actions/upload-artifact@v6
