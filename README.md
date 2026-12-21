@@ -12,6 +12,12 @@
 
 ---
 
+## 可选出厂配置
+
+三个机型共用 [diy-part2.sh](diy-part2.sh) 中的 `ENABLE_FACTORY_DEFAULTS=0`，默认关闭。改为 `1` 后提交、推送并重新构建，无需进入 menuconfig。具体设置集中在 [factory-defaults/apply.sh](customizations/firmware/factory-defaults/apply.sh)。
+
+启用后，全新刷入或恢复出厂设置时 LAN 管理地址为 `10.0.0.1`，用户名和初始密码均为 `root`。**这是公开弱密码，请在可信网络中首次登录并立即改密。** 保留配置升级时，已恢复的网络配置和密码优先。改回 `0` 只影响后续构建。
+
 ## 大分区 ubootmod 固件
 
 本仓库默认编译的 ubootmod 固件为 112M 分区，若你想编译 122M 分区固件，请将 `diy-part2.sh` 中取消以下注释：

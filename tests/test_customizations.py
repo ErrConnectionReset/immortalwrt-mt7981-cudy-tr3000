@@ -16,6 +16,7 @@ BASH = str(GIT_BASH) if os.name == "nt" and GIT_BASH and GIT_BASH.is_file() else
 
 def prepare_source(root, packages=True, upstream_translation=False):
     files = {
+        "package/base-files/files/etc/shadow": "root:::0:99999:7:::\ndaemon:*:0:0:99999:7:::\n",
         "feeds/packages/lang/rust/Makefile": "ci-llvm=true\n",
         "include/image.mk": "IMG_PREFIX:=$(SUBTARGET)\n",
         "target/linux/mediatek/dts/mt7981b-cudy-tr3000-v1.dtsi": (
@@ -104,6 +105,29 @@ class CustomizationTests(unittest.TestCase):
         self.assertIn("luci-app-mwan3 source not found", result.stdout)
         self.assertIn("libxcrypt Makefile not found", result.stdout)
         self.assertTrue((self.source / "files/etc/uci-defaults/98-usb-tether-failover").is_file())
+
+    def test_factory_defaults_switch(self):
+        prepare_source(self.source)
+        shadow = self.source / "package/base-files/files/etc/shadow"
+        original = shadow.read_text()
+        lan = self.source / "files/etc/board.d/99-z-factory-lan"
+        entry = self.source / "diy-part2.sh"
+        shutil.copytree(ROOT / "customizations", self.source / "customizations")
+        script = (ROOT / "diy-part2.sh").read_text(encoding="utf-8")
+        switch = next(line for line in script.splitlines() if line.startswith("ENABLE_FACTORY_DEFAULTS="))
+        for enabled in (0, 1):
+            entry.write_text(script.replace(switch, f"ENABLE_FACTORY_DEFAULTS={enabled}"),
+                             encoding="utf-8", newline="\n")
+            result = run_entry(self.source, entry)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if not enabled:
+                self.assertFalse(lan.exists())
+                self.assertEqual(shadow.read_text(), original)
+        self.assertIn("json_add_string ipaddr '10.0.0.1'", lan.read_text())
+        password = shadow.read_text().split(":")[1]
+        self.assertTrue(password.startswith("$6$"))
+        self.assertEqual(shadow.read_text().replace(password, ""), original)
+        self.assertNotIn(password, result.stdout)
 
     def test_vantage_home_keeps_acl_and_other_routes(self):
         prepare_source(self.source)

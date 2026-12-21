@@ -10,8 +10,11 @@
 # See /LICENSE for more information.
 #
 
-# Modify default IP
-#sed -i 's/192.168.1.1/192.168.50.5/g' package/base-files/files/bin/config_generate
+# 客制化出厂配置总开关（所有机型共用）。只改这一行，提交推送后重新构建。
+# 0 = 关闭（默认），沿用上游 LAN 地址和 root 密码。
+# 1 = 开启，出厂 LAN 地址为 10.0.0.1，root 密码为 root。首次登录后请立即改密。
+# 具体设置见 customizations/firmware/factory-defaults/apply.sh。
+ENABLE_FACTORY_DEFAULTS=0
 
 # Modify default theme
 #sed -i 's/luci-theme-bootstrap/luci-theme-argon/g' feeds/luci/collections/luci/Makefile
@@ -23,6 +26,12 @@
 # Source fixes are prepared before menuconfig/device selection; =m packages
 # need the same fixes as =y packages. Keep package-specific guards in modules.
 CUSTOMIZATIONS_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/customizations" || exit 1
+
+case "$ENABLE_FACTORY_DEFAULTS" in
+    0) echo "Custom factory defaults: disabled" ;;
+    1) bash "$CUSTOMIZATIONS_DIR/firmware/factory-defaults/apply.sh" || exit $? ;;
+    *) echo "ERROR: ENABLE_FACTORY_DEFAULTS must be 0 or 1" >&2; exit 1 ;;
+esac
 
 for MODULE in \
     packages/rust/apply.sh \

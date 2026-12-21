@@ -301,6 +301,56 @@ jobs:
           chmod +x $GITHUB_WORKSPACE/$DIY_P2_SH
           $GITHUB_WORKSPACE/$DIY_P2_SH
 
+      - name: 🔎 Record upstream revision and check MTK WiFi patches
+        working-directory: /workdir/openwrt
+        shell: bash
+        run: |
+          # 在指定 commit 检出和 DIY 完成后读取实际源码，避免误用构建仓库的 SHA。
+          upstream_sha=$(git rev-parse HEAD)
+          upstream_branch=$(git branch --show-current)
+          if [ -z "$upstream_branch" ]; then
+            upstream_branch="detached HEAD (cloned from $REPO_BRANCH)"
+          fi
+
+          # 基准为 PadavanOnly 711843c 的 025–042 补丁。仅核对源码文件，
+          # 不把哈希匹配视为运行时安全验证。历史版本或自定义源码不匹配时只告警。
+          manifest="$GITHUB_WORKSPACE/.github/mtwifi-security.sha256"
+          patches=package/mtk/drivers/mt_wifi/patches
+          matched=0
+          issues=()
+          while read -r digest name; do
+            if [ ! -f "$patches/$name" ]; then
+              issues+=("Missing: \`$name\`")
+            elif ! echo "$digest  $patches/$name" | sha256sum --check --status; then
+              issues+=("Changed: \`$name\`")
+            else
+              matched=$((matched + 1))
+            fi
+          done < "$manifest"
+          total=$((matched + ${#issues[@]}))
+          if [ "$total" -ne 18 ]; then
+            echo "::error::Invalid MTK WiFi patch manifest: expected 18 entries"
+            exit 1
+          fi
+          status="✅"
+          if [ "${#issues[@]}" -gt 0 ]; then
+            status="⚠️"
+            echo "::warning::Only $matched/$total MTK WiFi patch files match the reference. Review the build summary."
+          fi
+
+          {
+            echo "**🌿 Upstream Branch:** \`$upstream_branch\`"
+            echo
+            echo "**🔗 Upstream Commit:** \`$upstream_sha\`"
+            echo
+            echo "**🛡️ MTK WiFi Security Patches:** $status $matched/$total files match SHA-256 baseline [711843c](https://github.com/padavanonly/immortalwrt-mt798x-6.6/commit/711843c0f6ef70ea97b22308b30405fa2bd21c18)"
+            echo
+            if [ "${#issues[@]}" -gt 0 ]; then
+              printf -- '- %s\n' "${issues[@]}"
+              echo
+            fi
+          } | tee "$RUNNER_TEMP/upstream-summary.md" "$GITHUB_STEP_SUMMARY"
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         run: |
@@ -685,6 +735,7 @@ jobs:
               echo
               echo "**🔗 Builder Commit:** \`$BUILD_REPO_SHA\`"
               echo
+              cat "$RUNNER_TEMP/upstream-summary.md"
 
               if [ -n "$PREV_TAG" ]; then
                   echo "**🔁 Compared with:** \`$PREV_TAG\`"
