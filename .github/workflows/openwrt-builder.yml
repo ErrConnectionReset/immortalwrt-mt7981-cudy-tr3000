@@ -351,6 +351,9 @@ jobs:
             fi
           } | tee "$RUNNER_TEMP/upstream-summary.md" "$GITHUB_STEP_SUMMARY"
 
+          # 第二阶段仅跟踪 mt_wifi 正常编译时的 patch 返回结果，不额外执行 prepare。
+          python3 -B "$GITHUB_WORKSPACE/.github/mtwifi-check.py" instrument
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         run: |
@@ -383,6 +386,8 @@ jobs:
             # 4. 刷新配置并下载
             make defconfig
             make download -j$(nproc)
+            # 区分本轮新生成的清单和共享目录内已有的驱动记录。
+            touch "$RUNNER_TEMP/mtwifi-start"
             
             # 5. 开始编译
             # 使用 ccache 加速，并保留 Toolchain
@@ -393,6 +398,10 @@ jobs:
 
             echo "✅ $DEV build finished."
             df -hT /workdir
+
+            # 下一机型会复用或覆盖当前构建目录，必须在循环内完成核对。
+            python3 -B "$GITHUB_WORKSPACE/.github/mtwifi-check.py" "$DEV" \
+              | tee -a "$RUNNER_TEMP/upstream-summary.md" "$GITHUB_STEP_SUMMARY"
 
             # ============================================================
             # 6. Collect packages selected as <M>
