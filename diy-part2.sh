@@ -34,6 +34,7 @@ case "$ENABLE_FACTORY_DEFAULTS" in
 esac
 
 for MODULE in \
+    packages/luajit/apply.sh \
     packages/rust/apply.sh \
     build/image-name.sh \
     firmware/tr3000-fip/apply.sh \

@@ -1,4 +1,5 @@
 import os
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -91,6 +92,37 @@ for name in ['rustc-1-x86_64-unknown-linux-gnu', 'cargo-1-x86_64-unknown-linux-g
         (self.root / "build/x.py").write_text("raise SystemExit(1)")
         self.run_cmd("make", "-f", self.recipe, ok=False)
         self.assertFalse((self.root / "rust-ready").exists())
+
+    def test_migrate_verified_legacy(self):
+        self.prepare()
+        self.env["TR_RUST_KEY"] = "rust-host-v1-test"
+        self.run_cmd("make", "-f", self.recipe)
+        (self.root / "rust-ready").unlink()
+        (self.root / "compiled").unlink()
+        shutil.rmtree(self.dist)
+        self.env.update(TR_RUST_HIT="true", TR_RUST_LEGACY="rust-host-v1-test",
+                        TR_RUST_KEY="rust-host-v2-test")
+        self.run_cmd("make", "-f", self.recipe)
+        self.assertFalse((self.root / "compiled").exists())
+        self.assertTrue((self.root / "rust-ready").exists())
+        data = json.loads((self.root / "cache/manifest.json").read_text())
+        self.assertEqual(data["key"], self.env["TR_RUST_KEY"])
+
+    def test_rules_fingerprint(self):
+        original = self.recipe.read_text()
+        self.prepare()
+        key = self.env["TR_RUST_KEY"]
+        for name, same in [("README", True), ("toolchain/gcc/Makefile", False)]:
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("change")
+            self.run_cmd("git", "add", name)
+            self.run_cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                         "commit", "-qm", "change")
+            self.recipe.write_text(original)
+            (self.root / "outputs").unlink()
+            self.prepare()
+            self.assertEqual(key == self.env["TR_RUST_KEY"], same)
 
     def test_skip_128m(self):
         self.env["DEVICE_INPUT"] = "128M-Ubootmod"

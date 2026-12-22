@@ -18,6 +18,26 @@ FEED = Path("feeds/packages/lang/rust")
 CONFIGS = {"256M": "256m", "128M": "128m", "128M-Ubootmod": "128muboot"}
 
 
+def fingerprint(inputs):
+    digest = hashlib.sha256(json.dumps(inputs).encode())
+    for path in sorted(FEED.rglob("*")):
+        if path.is_file():
+            digest.update(str(path).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
+    return digest
+
+
+def legacy_key(inputs):
+    # v1 将脚本全文纳入哈希。仅用固定版本原文重算旧键，不执行下载的文件。
+    url = ("https://raw.githubusercontent.com/ErrConnectionReset/immortalwrt-mt7981-cudy-tr3000/"
+           "586c8ad405ecc10e868e6a47266436d943702f57/.github/rust-cache.py")
+    old = subprocess.run(["curl", "-fsSL", "--max-time", "10", url], capture_output=True)
+    if hashlib.sha256(old.stdout).hexdigest() != "87d886fb8ac87b0824f49d9caa7db97bdde1526a726f20214158c8c509e5806b":
+        return ""
+    digest = fingerprint(inputs)
+    digest.update(old.stdout)
+    return "rust-host-v1-" + digest.hexdigest()
+
+
 def log(message):
     print(message)
     with (TEMP / "rust-events").open("a") as out:
@@ -61,16 +81,23 @@ def prepare():
     if "\n" in compile_cmd.replace("\\\n", "") or "/x.py" not in compile_cmd:
         return
 
-    # 固定上游提交、已应用 DIY 的 Rust 配方及补丁、主机 ABI 和目标工具链，不受无关包选择影响。
+    # v2 只跟踪工具链和构建规则，不因上游文档、无线驱动或报告脚本更新而失效。
     inputs = [os.environ["REPO_URL"], subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
               os.environ.get("ImageOS"), platform.machine(), platform.libc_ver(), active[0],
               subprocess.check_output(["gcc", "-dumpfullversion"], text=True).strip()]
-    digest = hashlib.sha256(json.dumps(inputs).encode())
-    for path in sorted(FEED.rglob("*")):
-        if path.is_file():
-            digest.update(str(path).encode() + b"\0" + hashlib.sha256(path.read_bytes()).digest())
-    digest.update(Path(__file__).read_bytes())
-    key = "rust-host-v1-" + digest.hexdigest()
+    tree = ["git", "ls-tree"]
+    paths = ["--", "rules.mk", "include", "toolchain", "tools", "scripts", "config",
+             "target/linux/mediatek/Makefile", "target/linux/mediatek/filogic/target.mk"]
+    rules = subprocess.check_output(tree + ["HEAD"] + paths)
+    key = "rust-host-v2-" + fingerprint([inputs[0], rules.hex(), *inputs[2:]]).hexdigest()
+    if os.getenv("TR_RUST_MIGRATE") == "1":
+        # #40 与 #42 共用同一份 v1。即使 HEAD 已前进，也必须证明原版本构建规则一致。
+        baseline = "c377f2a9263b499a6656a290481e19a9824629ea"
+        if inputs[1] != baseline:
+            old = subprocess.run(tree + [baseline] + paths, capture_output=True)
+            if old.returncode == 0 and old.stdout == rules:
+                inputs[1] = baseline
+        output("legacy=" + legacy_key(inputs))
     (TEMP / "rust-profile").write_text(json.dumps(active[0]))
 
     # 整个配方仍是一条 shell 命令。源码编译失败必须向 make 传递失败，缓存写入失败只告警。
@@ -122,7 +149,9 @@ def restore(dist, host, target):
         return False
     try:
         expected = json.loads((CACHE / "manifest.json").read_text())
-        if manifest(CACHE, host, target) != expected:
+        actual = manifest(CACHE, host, target)
+        legacy = os.getenv("TR_RUST_LEGACY")
+        if expected != dict(actual, key=legacy or actual["key"]):
             raise ValueError("缓存指纹或 SHA-256 不匹配")
         # 只向空缺位置复制，不覆盖其他机型或增量编译产生的文件。
         dist.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +164,13 @@ def restore(dist, host, target):
     except (OSError, ValueError) as exc:
         log(f"校验或恢复失败，回退源码编译（{exc}）")
         return False
+    if legacy:
+        try:
+            (CACHE / "manifest.json").write_text(json.dumps(actual))
+            (TEMP / "rust-ready").touch()
+            log("旧版分发包校验通过，构建成功后迁移到 v2")
+        except OSError as exc:
+            log(f"已恢复分发包，跳过转存（{exc}）")
     log(f"已复用 {len(expected['files'])} 个校验通过的 Rust 分发包，继续上游安装")
     return True
 

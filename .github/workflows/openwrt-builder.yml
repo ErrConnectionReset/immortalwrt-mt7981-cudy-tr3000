@@ -52,6 +52,9 @@ env:
   # 仅复用本项目从源码构建的 Rust 分发包。设为 0 即可恢复上游原始构建流程。
   ENABLE_RUST_HOST_CACHE: '1'
   RUST_DIST_CACHE: /workdir/rust-host-dist
+  # 仅缓存 Go 主机编译器产物和 Go 原生构建缓存，设为 0 使用原始流程。
+  ENABLE_GO_HOST_CACHE: '1'
+  GO_HOST_CACHE: /workdir/go-host-cache
   REPO_URL: ${{ github.event.inputs.repo || github.event.client_payload.repo }}
   REPO_BRANCH: openwrt-24.10-6.6
   REPO_COMMIT: ${{ github.event.inputs.commit }}
@@ -440,6 +443,8 @@ jobs:
       # 必须在 feeds 和 DIY 完成后计算指纹。可执行工具只允许精确命中，不做前缀回退。
       - name: 🔑 Prepare Rust host cache
         id: rust_key
+        env:
+          TR_RUST_MIGRATE: '1'
         if: env.ENABLE_RUST_HOST_CACHE == '1'
         continue-on-error: true
         working-directory: /workdir/openwrt
@@ -454,11 +459,40 @@ jobs:
           path: ${{ env.RUST_DIST_CACHE }}
           key: ${{ steps.rust_key.outputs.key }}
 
+      # v2 未命中时只接受按旧算法精确重算的 v1，校验通过后再转存。
+      - name: 🦀 Restore compatible Rust v1 distribution
+        id: rust_old
+        if: steps.rust_key.outputs.key != '' && steps.rust_key.outputs.legacy != '' && steps.rust_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.RUST_DIST_CACHE }}
+          key: ${{ steps.rust_key.outputs.legacy }}
+
+      - name: 🔑 Prepare Go host cache
+        id: go_key
+        if: env.ENABLE_GO_HOST_CACHE == '1'
+        working-directory: /workdir/openwrt
+        continue-on-error: true
+        run: python3 "$GITHUB_WORKSPACE/.github/go-cache.py" prepare
+
+      - name: 🐹 Restore Go host cache
+        id: go_restore
+        if: steps.go_key.outputs.key != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.GO_HOST_CACHE }}
+          key: ${{ steps.go_key.outputs.key }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         env:
           TR_RUST_KEY: ${{ steps.rust_key.outputs.key }}
-          TR_RUST_HIT: ${{ steps.rust_restore.outputs.cache-hit }}
+          TR_RUST_HIT: ${{ steps.rust_restore.outputs.cache-hit == 'true' || steps.rust_old.outputs.cache-hit == 'true' }}
+          TR_RUST_LEGACY: ${{ steps.rust_old.outputs.cache-hit == 'true' && steps.rust_key.outputs.legacy || '' }}
+          TR_GO_KEY: ${{ steps.go_key.outputs.key }}
+          TR_GO_HIT: ${{ steps.go_restore.outputs.cache-hit }}
         run: |
           # 1. 确定编译列表
           if [ "${DEVICE_INPUT}" = "all" ]; then
@@ -473,6 +507,10 @@ jobs:
 
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
+          # 每次运行只接入一次，后续机型沿用 make 自身的增量判断。
+          if [ -n "$TR_GO_KEY" ]; then
+            python3 "$GITHUB_WORKSPACE/.github/go-cache.py" enable || echo "::warning::Go cache disabled"
+          fi
           # 仅在上游计时脚本格式匹配且 Perl 语法检查通过时启用，退出时还原。
           if python3 "$metrics" instrument; then
             trap 'cp -p "$RUNNER_TEMP/time.pl.original" scripts/time.pl || true' EXIT
@@ -758,6 +796,14 @@ jobs:
         with:
           path: ${{ env.RUST_DIST_CACHE }}
           key: ${{ steps.rust_key.outputs.key }}
+
+      - name: 🐹 Save Go host cache
+        if: steps.compile.outputs.status == 'success' && steps.go_key.outputs.key != '' && steps.go_restore.outputs.cache-hit != 'true' && steps.compile.outputs.go_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.GO_HOST_CACHE }}
+          key: ${{ steps.go_key.outputs.key }}
 
       # 全部机型共用一份下载目录。只比较文件名与字节数，避免额外读完整个目录。
       # 这里仅决定是否上传快照，源码完整性仍由 OpenWrt 自身校验。
