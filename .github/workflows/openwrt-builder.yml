@@ -49,6 +49,9 @@ env:
   DEVICE_INPUT: ${{ github.event.inputs.device || github.event.client_payload.device }}
   CCACHE_DIR: /workdir/.ccache
   CCACHE_MAXSIZE: 2G
+  # 仅复用本项目从源码构建的 Rust 分发包。设为 0 即可恢复上游原始构建流程。
+  ENABLE_RUST_HOST_CACHE: '1'
+  RUST_DIST_CACHE: /workdir/rust-host-dist
   REPO_URL: ${{ github.event.inputs.repo || github.event.client_payload.repo }}
   REPO_BRANCH: openwrt-24.10-6.6
   REPO_COMMIT: ${{ github.event.inputs.commit }}
@@ -434,8 +437,28 @@ jobs:
           # 第二阶段仅跟踪 mt_wifi 正常编译时的 patch 返回结果，不额外执行 prepare。
           python3 -B "$GITHUB_WORKSPACE/.github/mtwifi-check.py" instrument
 
+      # 必须在 feeds 和 DIY 完成后计算指纹。可执行工具只允许精确命中，不做前缀回退。
+      - name: 🔑 Prepare Rust host cache
+        id: rust_key
+        if: env.ENABLE_RUST_HOST_CACHE == '1'
+        continue-on-error: true
+        working-directory: /workdir/openwrt
+        run: python3 "$GITHUB_WORKSPACE/.github/rust-cache.py" prepare
+
+      - name: 🦀 Restore Rust host distribution
+        id: rust_restore
+        if: steps.rust_key.outputs.key != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.RUST_DIST_CACHE }}
+          key: ${{ steps.rust_key.outputs.key }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
+        env:
+          TR_RUST_KEY: ${{ steps.rust_key.outputs.key }}
+          TR_RUST_HIT: ${{ steps.rust_restore.outputs.cache-hit }}
         run: |
           # 1. 确定编译列表
           if [ "${DEVICE_INPUT}" = "all" ]; then
@@ -473,6 +496,12 @@ jobs:
             
             # 4. 刷新配置并下载
             make defconfig
+            # 只在实际启用 dufs 且架构配置一致时使用缓存。共享目录的增量判断仍由 make 管理。
+            export TR_RUST_DEVICE="$DEV"
+            unset TR_RUST_ACTIVE
+            if [ -n "$TR_RUST_KEY" ] && python3 "$GITHUB_WORKSPACE/.github/rust-cache.py" check; then
+              export TR_RUST_ACTIVE=1
+            fi
             python3 "$metrics" start || echo "::warning::Cannot snapshot build cache"
             started=$SECONDS
             make download -j$(nproc)
@@ -714,6 +743,21 @@ jobs:
               -exec cp -f {} "$GITHUB_WORKSPACE/firmware_collection/" \;
 
           echo "status=success" >> $GITHUB_OUTPUT
+
+      # 只有本次完整构建成功且确实新生成了分发包才保存。并发写入或缓存服务失败不阻断发布。
+      - name: 🦀 Report Rust host cache
+        id: rust_report
+        if: always() && steps.rust_key.outputs.key != ''
+        continue-on-error: true
+        run: python3 .github/rust-cache.py report
+
+      - name: 💾 Save Rust host distribution
+        if: steps.compile.outputs.status == 'success' && steps.rust_report.outputs.ready == 'true' && steps.rust_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.RUST_DIST_CACHE }}
+          key: ${{ steps.rust_key.outputs.key }}
 
       # 全部机型共用一份下载目录。只比较文件名与字节数，避免额外读完整个目录。
       # 这里仅决定是否上传快照，源码完整性仍由 OpenWrt 自身校验。
