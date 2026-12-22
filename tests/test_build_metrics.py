@@ -3,12 +3,36 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 metrics = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/build-metrics.py"))
+runner = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".github/runner-info.py"))
 
 
 class BuildMetricsTests(unittest.TestCase):
+    def test_packages(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "times.tsv"
+            self.assertIn("无可用", metrics["packages"](log))
+            log.write_text("package/a/compile\t5.00\t8.00\t0\ninvalid\n"
+                           "package/b/host-compile\t120.00\t204.00\t1\n")
+            report = metrics["packages"](log)
+            self.assertLess(report.index("host-compile"), report.index("a/compile"))
+            self.assertIn("00:02:00 | 204.0 | 1", report)
+
+    def test_runner_metrics(self):
+        speed = runner["memory_speed"]
+        with patch.dict(speed.__globals__, command=lambda *args: "Speed: Unknown"):
+            self.assertIn("未提供", speed())
+        with patch.dict(speed.__globals__, command=lambda *args: "Configured Memory Speed: 3200 MT/s"):
+            self.assertEqual(speed(), "3200 MT/s")
+        rate = runner["throughput"]
+        with patch.dict(os.environ, RUNNER_TEMP="."), patch.dict(
+                rate.__globals__, received=lambda p: 10000000 if p.name == "dev" else 0):
+            self.assertEqual(rate(2), "40.0 Mbit/s")
+            self.assertEqual(rate(0), "不可用")
+
     def test_shared_build_directory(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

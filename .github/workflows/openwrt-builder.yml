@@ -302,7 +302,9 @@ jobs:
           upstream=$(git -C openwrt rev-parse HEAD)
           echo "revision=$upstream-$config-$(date +%G%V)" >> "$GITHUB_OUTPUT"
           echo "dl=$scope-dl-" >> "$GITHUB_OUTPUT"
+          # 使用真实缓存流量估算恢复吞吐，避免额外下载测速文件。
           date +%s > "$RUNNER_TEMP/cache-restore-start"
+          cp /proc/net/dev "$RUNNER_TEMP/cache-net-start" || true
 
       - name: ⚙️ Restore compiler cache
         id: cc
@@ -362,6 +364,7 @@ jobs:
             echo "- CPU：$(awk -F ': ' '/^model name/ {print $2; exit}' /proc/cpuinfo)，可用逻辑核心 $(nproc)"
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 .github/runner-info.py "$elapsed" || echo "::warning::Runner metrics unavailable"
           ccache --set-config=max_size=$CCACHE_MAXSIZE
           ccache --set-config=cache_dir=$CCACHE_DIR
           ccache --set-config=compression=true
@@ -447,6 +450,12 @@ jobs:
 
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
+          # 仅在上游计时脚本格式匹配且 Perl 语法检查通过时启用，退出时还原。
+          if python3 "$metrics" instrument; then
+            trap 'cp -p "$RUNNER_TEMP/time.pl.original" scripts/time.pl || true' EXIT
+          else
+            echo "::warning::Package timing unavailable, continuing normal build"
+          fi
           for DEV in $DEVICES; do
             echo "::group::🚀 Building $DEV"
             
@@ -476,6 +485,8 @@ jobs:
             started=$SECONDS
             retry_time=-
             build_status=success
+            # 仅统计本机型编译及重试，不计入 download 或上一机型的记录。
+            export TR_PACKAGE_TIMES="$RUNNER_TEMP/package-times-$DEV.tsv"
             if make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
               parallel_time=$((SECONDS - started))
             else
@@ -486,6 +497,7 @@ jobs:
               retry_time=$((SECONDS - started))
             fi
 
+            unset TR_PACKAGE_TIMES
             # 单线程兜底失败时也先记录耗时，再按原逻辑终止构建。
             python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
               || echo "::warning::Cannot report build metrics for $DEV"

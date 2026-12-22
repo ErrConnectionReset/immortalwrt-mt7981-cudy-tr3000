@@ -1,11 +1,58 @@
-"""在 OpenWrt 根目录采集单个机型的构建统计，不修改缓存或编译目录。"""
+"""在 OpenWrt 根目录采集分机型统计，临时接入上游计时器。"""
 
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import time
+
+
+def instrument():
+    # 默认静默构建会丢弃 time.pl 的标准输出。沿用其测量值，不改变命令、输出或退出码。
+    script = Path("scripts/time.pl")
+    original = script.read_text()
+    marker = "exit $exitcode;"
+    if original.count(marker) != 1 or "my (undef, undef, $cuser, $csystem)" not in original:
+        raise SystemExit("Unsupported scripts/time.pl")
+    hook = r"""
+    if ($ENV{TR_PACKAGE_TIMES} && $prefix =~ m{^time: (package/[a-zA-Z0-9_+./-]+/(?:[a-zA-Z0-9_+.-]+-)?compile)$}) {
+        my $task = $1;
+        if (open(my $log, '>>', $ENV{TR_PACKAGE_TIMES})) {
+            printf $log "%s\t%.2f\t%.2f\t%d\n", $task,
+                ($sec2 - $sec) + ($usec2 - $usec) / 1000000, $cuser + $csystem, $exitcode;
+            close $log;
+        }
+    }
+    """
+    candidate = script.with_name("time.pl.metrics")
+    try:
+        shutil.copy2(script, Path(os.environ["RUNNER_TEMP"]) / "time.pl.original")
+        candidate.write_text(original.replace(marker, hook + marker))
+        shutil.copystat(script, candidate)
+        subprocess.run(["perl", "-c", str(candidate)], check=True)
+        candidate.replace(script)
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def packages(path):
+    rows = []
+    if path.exists():
+        for line in path.read_text(errors="replace").splitlines():
+            match = re.fullmatch(r"(package/[\w+./-]+compile)\t(\d+\.\d+)\t(\d+\.\d+)\t(\d+)", line)
+            if match:
+                task, wall, cpu, code = match.groups()
+                rows.append((float(wall), task, float(cpu), code))
+    if not rows:
+        return "本轮无可用的软件包计时记录。"
+    lines = ["#### 软件包耗时前 15（独立调用，含重试，任务可重叠，不能相加）",
+             "", "| 编译任务 | 经过时间 | CPU 秒 | 退出码 |", "| --- | ---: | ---: | ---: |"]
+    for wall, task, cpu, code in sorted(rows, reverse=True)[:15]:
+        lines.append(f"| `{task}` | {duration(round(wall))} | {cpu:.1f} | {code} |")
+    return "\n".join(lines)
 
 
 def counters():
@@ -86,6 +133,9 @@ def stages(start, end):
 
 
 def main():
+    if sys.argv[1] == "instrument":
+        instrument()
+        return
     path = Path(os.environ["RUNNER_TEMP"]) / "build-metrics.json"
     if sys.argv[1] == "start":
         path.unlink(missing_ok=True)
@@ -107,6 +157,8 @@ def main():
 本轮 ccache：{usage(before['stats'], after['stats'])}
 
 {timeline}
+
+{packages(path.parent / f"package-times-{device}.tsv")}
 """
     print(report)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
