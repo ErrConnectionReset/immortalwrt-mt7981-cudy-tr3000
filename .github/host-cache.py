@@ -258,9 +258,20 @@ def enable(name):
                 copy = copy.replace("cp -a", "cp -an")
                 install = upstream.replace("$(call Host/Install/Default)", copy).lstrip()
             else:
-                # 保留当前源码提供的 relink 目录，沿用原有锁及静态扩展重链接。
+                # 保留源码提供的 Makefile.PL，但在源码树外重链接。
+                # MakeMaker 会自动识别父级 Perl 源码树，误用尚未配置的 config.h 和 libperl.a。
+                # 缓存命中时应使用已安装的 CORE 头文件与静态库，不能进入未编译的源码树。
                 prepare = ""
-                install = copy + "\n\t$(MAKE) -C " + upstream.split("$(MAKE) -C ", 1)[1]
+                # installperl 将核心库设为只读。共享 staging 中再次安装时先解除旧文件链接，
+                # 再复制归档文件，避免覆盖失败或通过硬链接改写其他文件。
+                copy = copy.replace("cp -a ", "cp -a --remove-destination ")
+                relink = "$(HOST_BUILD_DIR)-cache-relink"
+                upstream_relink = upstream[upstream.index("$(MAKE) -C "):].replace(
+                    "$(HOST_BUILD_DIR)/relink", relink)
+                install = (copy + f'\n\tmkdir -p "{relink}"'
+                           f'\n\tcp "$(HOST_BUILD_DIR)/relink/Makefile.PL" "{relink}/"'
+                           + "\n\t" + upstream_relink
+                           + f'\n\trm -rf "{relink}"')
             install += f'\n\t{helper} smoke {name} "{prefix}"'
         # 只替换主机构建方法，保留依赖图、安装后钩子及本轮 make 生成的标记。
         block = f"""

@@ -644,8 +644,10 @@ jobs:
             fi
             python3 "$metrics" start || echo "::warning::Cannot snapshot build cache"
             started=$SECONDS
+            echo "⬇️ $DEV 开始预下载源码"
             make download -j$(nproc)
             download_time=$((SECONDS - started))
+            echo "✅ $DEV 预下载完成（${download_time}s），开始编译固件"
             # 区分本轮新生成的清单和共享目录内已有的驱动记录。
             touch "$RUNNER_TEMP/mtwifi-start"
             
@@ -665,12 +667,24 @@ jobs:
               echo "host_fallback=true" >> "$GITHUB_OUTPUT"
               host_keys=""
             fi
-            if make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
+            # V=w 保留子 make 的标准错误，不展开所有编译命令。兜底前先保存首次失败的诊断。
+            parallel_log="$RUNNER_TEMP/parallel-$DEV.log"
+            if (set -o pipefail; make -j"$(nproc)" V=w CC="ccache gcc" CXX="ccache g++" 2>&1 | tee "$parallel_log"); then
               parallel_time=$((SECONDS - started))
             else
+              parallel_status=$?
               parallel_time=$((SECONDS - started))
-              echo "⚠️ Multi-threaded failed, retrying single-threaded..."
+              echo "::warning::$DEV 并行编译失败（退出码 $parallel_status，耗时 ${parallel_time}s），开始单线程详细重试"
+              {
+                printf '\n### %s 并行编译失败（退出码 %s，耗时 %ss）\n\n' "$DEV" "$parallel_status" "$parallel_time"
+                printf '以下为单线程重试前的首批错误行。\n\n'
+                printf '<pre>\n'
+                awk 'tolower($0) ~ /error:|fatal:|undefined reference|cannot find|permission denied|no such file|no rule to make target|failed to build|\*\*\*/ && ++n <= 20 { print substr($0,1,500) }' "$parallel_log" \
+                  | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+                printf '</pre>\n'
+              } >> "$GITHUB_STEP_SUMMARY"
               if [ "${TR_HOST_ACTIVE:-}" = 1 ]; then
+                echo "⚠️ 恢复原始主机工具配方，重试时可能从源码重建已命中的工具"
                 python3 "$host_cache" reset
                 unset TR_HOST_ACTIVE
                 host_keys=""

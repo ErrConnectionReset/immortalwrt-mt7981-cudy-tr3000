@@ -124,3 +124,57 @@ cp /bin/true "$dest{prefix}/usr/bin/perl"
         self.cmd(*args)
         self.assertEqual(manifest.read_bytes(), original)
         self.assertEqual((self.root / "outputs").read_text(), "perl_ready=true\n")
+
+    def test_perl_restore_relinks_outside_source_tree(self):
+        source = self.root / "build/perl-5.40.5"
+        (source / "relink").mkdir(parents=True)
+        (source / "relink/Makefile.PL").write_text("relink recipe\n")
+        (source / "config_h.SH").touch()
+        (source / "perl.h").touch()
+        recipe = self.root / "feeds/packages/lang/perl/Makefile"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text("""define Host/Install
+	$(MAKE) -C $(HOST_BUILD_DIR)/relink clean || true
+	(cd $(HOST_BUILD_DIR)/relink && $(HOST_PERL_PREFIX)/bin/perl Makefile.PL)
+	$(call perlmod/host/relink,$(HOST_BUILD_DIR)/relink)
+endef
+define perlmod/host/relink
+	test "$(1)" = "$(HOST_BUILD_DIR)-cache-relink"
+	test -f "$(1)/Makefile.PL"
+endef
+define HostBuild
+all:
+	$(call Host/Install)
+endef
+$(eval $(call HostBuild))
+""")
+        cache = self.root / "host-cache"
+        bin_dir = cache / "perl/tree/usr/bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("perl", "generate_uudmap"):
+            shutil.copy2("/bin/true", bin_dir / name)
+        lib = bin_dir.parent / "lib"
+        lib.mkdir()
+        (lib / "readonly.pm").write_text("cached")
+        (lib / "readonly.pm").chmod(0o444)
+        self.env.update(RUNNER_TEMP=str(self.root), TR_HOST_CACHE=str(cache),
+                        TR_PERL_KEY="test", TR_PERL_HIT="true", TR_HOST_ACTIVE="1",
+                        TR_HOST_DEVICE="256M")
+        code = """import hashlib, json, runpy, sys
+from pathlib import Path
+ns = runpy.run_path(sys.argv[1])
+recipe = Path(ns['TOOLS']['perl'][0]) / 'Makefile'
+ns['TOOLS']['perl'] = (*ns['TOOLS']['perl'][:3], hashlib.sha256(recipe.read_bytes()).hexdigest())
+manifest = Path(ns['CACHE']) / 'perl/manifest.json'
+manifest.write_text(json.dumps(ns['verify']('perl')))
+ns['enable']('perl')
+"""
+        self.cmd(sys.executable, "-c", code, HOST)
+        prefix = self.root / "staging_dir/hostpkg"
+        for model in ("256M", "128M", "128M-Ubootmod"):
+            self.env["TR_HOST_DEVICE"] = model
+            self.cmd("make", "-sf", recipe, f"HOST_BUILD_DIR={source}",
+                     f"HOST_PERL_PREFIX={prefix}/usr")
+            self.assertFalse(Path(str(source) + "-cache-relink").exists())
+            self.assertEqual((prefix / "usr/lib/readonly.pm").read_text(), "cached")
+            self.assertEqual((prefix / "usr/lib/readonly.pm").stat().st_mode & 0o777, 0o444)
