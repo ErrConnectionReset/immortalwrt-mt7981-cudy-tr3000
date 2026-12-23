@@ -13,6 +13,9 @@ import tempfile
 
 ROOT = Path(os.environ["GITHUB_WORKSPACE"])
 CACHE = Path(os.environ["GO_HOST_CACHE"])
+BUILD = Path(os.environ["TR_GO_BUILD_CACHE"])
+TEMP = Path(os.environ["RUNNER_TEMP"])
+EVENTS = TEMP / "go-events"
 FEED = Path("feeds/packages/lang/golang")
 RECIPE = FEED / "golang/Makefile"
 PARTS = ("bin", "pkg/tool", "pkg/include", "src")
@@ -20,8 +23,65 @@ PARTS = ("bin", "pkg/tool", "pkg/include", "src")
 
 def log(message):
     print(message)
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"\n- Go Host：{message}", file=out)
+    with EVENTS.open("a", encoding="utf-8") as out:
+        print(f"- {message}", file=out)
+
+
+def snapshot():
+    # 只统计 Go 的数据文件，不把索引、清理标记或访问时间变化算成新增缓存。
+    return {p.name: p.stat().st_size for p in BUILD.glob("??/*-d") if p.is_file()}
+
+
+def start_cache():
+    # V1 组合归档仍按原路径恢复。独立快照优先，首次升级可沿用旧目录。
+    legacy = CACHE / "gocache"
+    source = os.getenv("TR_GO_SNAPSHOT")
+    if not source and legacy.is_dir() and not BUILD.exists():
+        legacy.rename(BUILD)
+        source = "旧版 Go Host 归档"
+    BUILD.mkdir(exist_ok=True)
+    before = snapshot()
+    # Linux relatime 下只重置访问时间，保留 Go 用于淘汰的修改时间。
+    # 读取旧数据文件是复用信号，不能折算成 go build 的精确命中率。
+    for name in before:
+        path = BUILD / name[:2] / name
+        os.utime(path, ns=(0, path.stat().st_mtime_ns))
+    (TEMP / "go-before.json").write_text(json.dumps(before))
+    log(f"GOCACHE 来源：{source or '冷启动'}，构建前 {len(before)} 个数据文件，"
+        f"{sum(before.values()) / 2**20:.1f} MiB")
+
+
+def report():
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+        print("### 🐹 Go Host 与 GOCACHE\n", file=out)
+        print(f"- Go Host 键：`{os.environ['TR_GO_KEY']}`", file=out)
+        if EVENTS.exists():
+            print(EVENTS.read_text(encoding="utf-8").rstrip(), file=out)
+        # 命中后 Go 任务通常跌出 TOP 15，仍保留各机型的实际调用（含重试）。
+        for path in sorted(TEMP.glob("package-times-*.tsv")):
+            device = path.stem.removeprefix("package-times-")
+            for line in path.read_text(errors="replace").splitlines():
+                fields = line.split("\t")
+                if len(fields) == 4 and fields[0].endswith(("/golang/host-compile", "/frp/compile")):
+                    task, wall, cpu, code = fields
+                    print(f"- {device} `{task}`：{wall} 秒，CPU {cpu} 秒，退出码 {code}", file=out)
+        state = TEMP / "go-before.json"
+        if not state.exists():
+            print("- GOCACHE 未接入，沿用上游配置。", file=out)
+            return
+        before, after = json.loads(state.read_text()), snapshot()
+        accessed = sum((BUILD / name[:2] / name).stat().st_atime_ns > 0
+                       for name in before.keys() & after.keys())
+        print(f"- GOCACHE 构建后 {len(after)} 个数据文件，{sum(after.values()) / 2**20:.1f} MiB，"
+              f"新增 {len(after.keys() - before.keys())} 个，旧文件访问迹象 {accessed} 个"
+              "（全机型合计，含可能的重写，不代表命中率）。", file=out)
+        if after and (after != before or not os.getenv("TR_GO_SNAPSHOT")):
+            digest = hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest()
+            with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+                print("snapshot=" + digest, file=outputs)
+            print("- 已生成独立快照，完整构建成功后尝试保存，结果见 Save GOCACHE。", file=out)
+        else:
+            print("- 数据清单未变或为空，跳过保存。", file=out)
 
 
 def files(root):
@@ -94,7 +154,10 @@ def enable():
     values = FEED / "golang-values.mk"
     old = values.read_text()
     if "$(TMP_DIR)/go-build" in old:
-        values.write_text(old.replace("$(TMP_DIR)/go-build", "$(GO_HOST_CACHE)/gocache"))
+        start_cache()
+        values.write_text(old.replace("$(TMP_DIR)/go-build", str(BUILD)))
+    else:
+        log("未找到默认 Go 缓存路径，保留上游设置")
     temp = RECIPE.with_suffix(".cache-tmp")
     temp.write_text(head + "define Host/Compile\n" + compile_cmd + "\nendef" + tail)
     temp.replace(RECIPE)
@@ -141,5 +204,6 @@ def restore(build):
 
 
 if __name__ == "__main__":
-    actions = {"prepare": prepare, "enable": enable, "collect": collect, "restore": restore}
+    actions = {"prepare": prepare, "enable": enable, "collect": collect, "restore": restore,
+               "report": report}
     actions[sys.argv[1]](*map(Path, sys.argv[2:]))

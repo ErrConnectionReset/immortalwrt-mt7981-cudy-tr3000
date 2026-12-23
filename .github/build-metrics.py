@@ -18,7 +18,7 @@ def instrument():
     if original.count(marker) != 1 or "my (undef, undef, $cuser, $csystem)" not in original:
         raise SystemExit("Unsupported scripts/time.pl")
     hook = r"""
-    if ($ENV{TR_PACKAGE_TIMES} && $prefix =~ m{^time: (package/[a-zA-Z0-9_+./-]+/(?:[a-zA-Z0-9_+.-]+-)?compile)$}) {
+    if ($ENV{TR_PACKAGE_TIMES} && $prefix =~ m{^time: ((?:package|tools)/[a-zA-Z0-9_+./-]+/(?:[a-zA-Z0-9_+.-]+-)?compile)$}) {
         my $task = $1;
         if (open(my $log, '>>', $ENV{TR_PACKAGE_TIMES})) {
             printf $log "%s\t%.2f\t%.2f\t%d\n", $task,
@@ -38,21 +38,31 @@ def instrument():
         candidate.unlink(missing_ok=True)
 
 
-def packages(path):
-    rows = []
-    if path.exists():
-        for line in path.read_text(errors="replace").splitlines():
-            match = re.fullmatch(r"(package/[\w+./-]+compile)\t(\d+\.\d+)\t(\d+\.\d+)\t(\d+)", line)
-            if match:
-                task, wall, cpu, code = match.groups()
-                rows.append((float(wall), task, float(cpu), code))
+def ranking(rows, title):
     if not rows:
-        return "本轮无可用的软件包计时记录。"
-    lines = ["#### 软件包耗时前 15（独立调用，含重试，任务可重叠，不能相加）",
+        return f"本轮无可用的{title}计时记录。"
+    lines = [f"#### {title}耗时前 15（独立调用，含重试，任务可重叠，不能相加）",
              "", "| 编译任务 | 经过时间 | CPU 秒 | 退出码 |", "| --- | ---: | ---: | ---: |"]
     for wall, task, cpu, code in sorted(rows, reverse=True)[:15]:
         lines.append(f"| `{task}` | {duration(round(wall))} | {cpu:.1f} | {code} |")
     return "\n".join(lines)
+
+
+def packages(path):
+    rows = []
+    if path.exists():
+        for line in path.read_text(errors="replace").splitlines():
+            match = re.fullmatch(r"((?:package|tools)/[\w+./-]+compile)\t(\d+\.\d+)\t(\d+\.\d+)\t(\d+)", line)
+            if match:
+                task, wall, cpu, code = match.groups()
+                rows.append((float(wall), task, float(cpu), code))
+    # 保留软件包总榜。Host 是其子集，tools 单列，不能跨榜累加。
+    packages = [r for r in rows if r[1].startswith("package/")]
+    return "\n\n".join([
+        ranking(packages, "软件包"),
+        ranking([r for r in packages if r[1].endswith("/host-compile")], "软件包主机工具（Host）"),
+        ranking([r for r in rows if r[1].startswith("tools/")], "主机工具（tools）"),
+    ])
 
 
 def counters():

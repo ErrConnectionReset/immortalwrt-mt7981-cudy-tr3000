@@ -55,6 +55,11 @@ env:
   # 仅缓存 Go 主机编译器产物和 Go 原生构建缓存，设为 0 使用原始流程。
   ENABLE_GO_HOST_CACHE: '1'
   GO_HOST_CACHE: /workdir/go-host-cache
+  # 独立滚动保存 Go 构建数据，避免主机编译器精确命中后冻结新增条目。
+  TR_GO_BUILD_CACHE: /workdir/go-build-cache
+  # 设为 0 可关闭 gettext-full Host 和 tools/cmake 复用，保留所有计时榜单及旧缓存。
+  ENABLE_HOST_TOOLS_CACHE: '1'
+  TR_HOST_CACHE: /workdir/host-tools-cache
   REPO_URL: ${{ github.event.inputs.repo || github.event.client_payload.repo }}
   REPO_BRANCH: openwrt-24.10-6.6
   REPO_COMMIT: ${{ github.event.inputs.commit }}
@@ -485,14 +490,56 @@ jobs:
           path: ${{ env.GO_HOST_CACHE }}
           key: ${{ steps.go_key.outputs.key }}
 
+      # 沿用 Go Host 的隔离范围，只取同一编译环境下的最新快照。
+      - name: 🐹 Restore GOCACHE
+        id: go_build
+        if: steps.go_key.outputs.key != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_GO_BUILD_CACHE }}
+          key: gocache-${{ steps.go_key.outputs.key }}-latest
+          restore-keys: gocache-${{ steps.go_key.outputs.key }}-
+
+      # 两个工具单独精确恢复，不使用相近版本的可执行文件。
+      - name: 🔑 Prepare host tool keys
+        id: host_keys
+        if: env.ENABLE_HOST_TOOLS_CACHE == '1'
+        working-directory: /workdir/openwrt
+        continue-on-error: true
+        run: python3 "$GITHUB_WORKSPACE/.github/host-cache.py" prepare
+
+      - name: 📦 Restore gettext host
+        id: gettext_restore
+        if: steps.host_keys.outputs.gettext != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/gettext
+          key: ${{ steps.host_keys.outputs.gettext }}
+
+      - name: 📦 Restore cmake host
+        id: cmake_restore
+        if: steps.host_keys.outputs.cmake != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/cmake
+          key: ${{ steps.host_keys.outputs.cmake }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         env:
+          TR_GETTEXT_KEY: ${{ steps.host_keys.outputs.gettext }}
+          TR_CMAKE_KEY: ${{ steps.host_keys.outputs.cmake }}
+          TR_GETTEXT_HIT: ${{ steps.gettext_restore.outputs.cache-hit }}
+          TR_CMAKE_HIT: ${{ steps.cmake_restore.outputs.cache-hit }}
           TR_RUST_KEY: ${{ steps.rust_key.outputs.key }}
           TR_RUST_HIT: ${{ steps.rust_restore.outputs.cache-hit == 'true' || steps.rust_old.outputs.cache-hit == 'true' }}
           TR_RUST_LEGACY: ${{ steps.rust_old.outputs.cache-hit == 'true' && steps.rust_key.outputs.legacy || '' }}
           TR_GO_KEY: ${{ steps.go_key.outputs.key }}
           TR_GO_HIT: ${{ steps.go_restore.outputs.cache-hit }}
+          TR_GO_SNAPSHOT: ${{ steps.go_build.outputs.cache-matched-key }}
         run: |
           # 1. 确定编译列表
           if [ "${DEVICE_INPUT}" = "all" ]; then
@@ -507,6 +554,10 @@ jobs:
 
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
+          host_cache="$GITHUB_WORKSPACE/.github/host-cache.py"
+          if [ -n "$TR_GETTEXT_KEY$TR_CMAKE_KEY" ]; then
+            python3 "$host_cache" enable || echo "::warning::Host cache unavailable"
+          fi
           # 每次运行只接入一次，后续机型沿用 make 自身的增量判断。
           if [ -n "$TR_GO_KEY" ]; then
             python3 "$GITHUB_WORKSPACE/.github/go-cache.py" enable || echo "::warning::Go cache disabled"
@@ -554,17 +605,31 @@ jobs:
             build_status=success
             # 仅统计本机型编译及重试，不计入 download 或上一机型的记录。
             export TR_PACKAGE_TIMES="$RUNNER_TEMP/package-times-$DEV.tsv"
+            # 只有实际配置匹配时才接管主机工具，机型切换时不重放缓存或清空 staging。
+            export TR_HOST_DEVICE="$DEV"
+            if [ -n "${TR_GETTEXT_KEY:-}${TR_CMAKE_KEY:-}" ] && python3 "$host_cache" check; then
+              export TR_HOST_ACTIVE=1
+            elif [ -n "${TR_GETTEXT_KEY:-}${TR_CMAKE_KEY:-}" ]; then
+              python3 "$host_cache" reset
+              echo "host_fallback=true" >> "$GITHUB_OUTPUT"
+              unset TR_GETTEXT_KEY TR_CMAKE_KEY
+            fi
             if make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
               parallel_time=$((SECONDS - started))
             else
               parallel_time=$((SECONDS - started))
               echo "⚠️ Multi-threaded failed, retrying single-threaded..."
+              if [ "${TR_HOST_ACTIVE:-}" = 1 ]; then
+                python3 "$host_cache" reset
+                unset TR_HOST_ACTIVE TR_GETTEXT_KEY TR_CMAKE_KEY
+                echo "host_fallback=true" >> "$GITHUB_OUTPUT"
+              fi
               started=$SECONDS
               make -j1 V=s || build_status=failed
               retry_time=$((SECONDS - started))
             fi
 
-            unset TR_PACKAGE_TIMES
+            unset TR_PACKAGE_TIMES TR_HOST_ACTIVE
             # 单线程兜底失败时也先记录耗时，再按原逻辑终止构建。
             python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
               || echo "::warning::Cannot report build metrics for $DEV"
@@ -797,6 +862,24 @@ jobs:
           path: ${{ env.RUST_DIST_CACHE }}
           key: ${{ steps.rust_key.outputs.key }}
 
+      # 共用目录仅在循环结束后统计一次，失败也保留诊断，禁止保存半成品。
+      - name: 🐹 Report Go Host and GOCACHE
+        id: go_report
+        if: always() && steps.go_key.outputs.key != ''
+        continue-on-error: true
+        env:
+          TR_GO_KEY: ${{ steps.go_key.outputs.key }}
+          TR_GO_SNAPSHOT: ${{ steps.go_build.outputs.cache-matched-key }}
+        run: python3 .github/go-cache.py report
+
+      - name: 🐹 Save GOCACHE
+        if: steps.compile.outputs.status == 'success' && steps.go_report.outputs.snapshot != ''
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_GO_BUILD_CACHE }}
+          key: gocache-${{ steps.go_key.outputs.key }}-${{ steps.go_report.outputs.snapshot }}
+
       - name: 🐹 Save Go host cache
         if: steps.compile.outputs.status == 'success' && steps.go_key.outputs.key != '' && steps.go_restore.outputs.cache-hit != 'true' && steps.compile.outputs.go_ready == 'true'
         continue-on-error: true
@@ -804,6 +887,41 @@ jobs:
         with:
           path: ${{ env.GO_HOST_CACHE }}
           key: ${{ steps.go_key.outputs.key }}
+
+      # 只上传完整构建后通过验证的安装树，降级或已有精确命中时不重复保存。
+      - name: 💾 Save gettext host
+        id: gettext_save
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.host_fallback != 'true' && steps.compile.outputs.gettext_ready == 'true' && steps.gettext_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/gettext
+          key: ${{ steps.host_keys.outputs.gettext }}
+
+      - name: 💾 Save cmake host
+        id: cmake_save
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.host_fallback != 'true' && steps.compile.outputs.cmake_ready == 'true' && steps.cmake_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/cmake
+          key: ${{ steps.host_keys.outputs.cmake }}
+
+      - name: 🛠️ Report host tools
+        if: always() && env.ENABLE_HOST_TOOLS_CACHE == '1'
+        continue-on-error: true
+        run: |
+          {
+            echo '### 🛠️ gettext-full Host 与 tools/cmake 缓存'
+            echo
+            if [ -s "$RUNNER_TEMP/host-events" ]; then
+              cat "$RUNNER_TEMP/host-events"
+            else
+              echo '本轮无缓存接入记录。'
+            fi
+            echo
+            echo '保存步骤：gettext ${{ steps.gettext_save.outcome }}，cmake ${{ steps.cmake_save.outcome }}。实际写入见步骤日志。'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # 全部机型共用一份下载目录。只比较文件名与字节数，避免额外读完整个目录。
       # 这里仅决定是否上传快照，源码完整性仍由 OpenWrt 自身校验。
