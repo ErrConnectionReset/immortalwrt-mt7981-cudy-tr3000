@@ -18,6 +18,12 @@ TOOLS = {
                 "f37d8dc71ad32e3d995918cd987cf4c4e2a1a0033001c32ba11a44ae15823203"),
     "cmake": ("tools/cmake", "host", "3.30.5",
               "9ca11f2157dd5c2c8a885745f66b5f4929fc34d32b1409e2ba823e49ec6a77ad"),
+    "libunistring": ("package/libs/libunistring", "hostpkg", "1.2",
+                     "76d9fc5ef92b1169928e9c79394e6485f7a63d86d7450180deb6213001892dd5"),
+    "python3": ("feeds/packages/lang/python/python3", "hostpkg", "3.11.18",
+                "e3e654e2dc26555131b45080538207b3e0012db38a5eee3f7351dd1d700101b4"),
+    "perl": ("feeds/packages/lang/perl", "hostpkg", "5.40.5",
+             "d86b20134a40fb7b8f75a6f8b0c68b908440327ebd7be69d44554a1e02073f1b"),
 }
 
 
@@ -47,8 +53,9 @@ def profile(path):
 def prepare():
     configs = {"256M": "256m", "128M": "128m", "128M-Ubootmod": "128muboot"}
     device = os.environ["DEVICE_INPUT"]
-    profiles = [profile(ROOT / "config" / (configs[d] + ".config"))
+    paths_in = [ROOT / "config" / (configs[d] + ".config")
                 for d in (configs if device == "all" else [device])]
+    profiles = [profile(p) for p in paths_in]
     if not profiles[0] or any(p != profiles[0] for p in profiles):
         log("Host", "机型主机配置不一致，使用上游流程")
         return
@@ -76,6 +83,26 @@ def prepare():
         changes = read("git", "diff", "--binary", "HEAD", "--", *paths)
         extra = read("git", "ls-files", "--others", "--exclude-standard", "--", *paths)
         inputs = [common, expected, changes, [(p, sha(Path(p))) for p in extra.splitlines()]]
+        # feeds 独立于主仓库更新，只为新增工具追加输入，不改变已有两个 V1 键。
+        if name in ("python3", "perl"):
+            link = Path("package/feeds/packages") / name
+            if not link.exists() or not link.samefile(recipe.parent):
+                log(name, "未安装对应 feed 或来源不同，跳过")
+                continue
+            files = list(recipe.parent.rglob("*"))
+            if name == "python3":
+                files.extend(recipe.parent.parent.glob("*.mk"))
+                for dep in ("libffi", "bzip2", "readline"):
+                    files.extend(Path("feeds/packages/libs", dep).rglob("*"))
+            else:
+                threads = {"CONFIG_PERL_THREADS=y" in p.read_text().splitlines() for p in paths_in}
+                if len(threads) != 1:
+                    log(name, "机型线程配置不同，跳过")
+                    continue
+                enabled = threads.pop()
+                inputs.append(enabled)
+                (TEMP / "perl-threads").write_text(json.dumps(enabled))
+            inputs.append([(str(p), sha(p)) for p in sorted(files) if p.is_file()])
         output(name, f"{name}-host-v1-" + hashlib.sha256(json.dumps(inputs).encode()).hexdigest())
 
 
@@ -107,9 +134,31 @@ def verify(name, *, restored=False):
     return data
 
 
-def smoke(name):
+def smoke(name, prefix=None):
     # 等 make 构建好主机依赖库再试运行。失败时触发工作流原有的源码重试。
-    tree = CACHE / name / "tree"
+    tree = Path(prefix) if prefix else CACHE / name / "tree"
+    if name == "libunistring":
+        # 主机只安装静态库。实际编译链接一次，检测头文件缺失、损坏或架构不匹配。
+        subprocess.run(["gcc", "-I" + str(tree / "include"), "-x", "c", "-", "-x", "none",
+                        tree / "lib/libunistring.a", "-o", os.devnull], check=True, timeout=20,
+                       input=b'#include <unistr.h>\nint main(void){return u8_strlen((const uint8_t*)"");}')
+        return
+    if name == "python3":
+        subprocess.run([tree / "bin/python3.11", "-IB", "-c",
+                        "import sys,sysconfig,ctypes,encodings,ssl,setuptools,pip,pathlib;"
+                        "assert sys.version.split()[0]==sys.argv[1];"
+                        "assert pathlib.Path(sys.prefix).resolve()==pathlib.Path(sys.argv[2]).resolve();"
+                        "assert all(pathlib.Path(m.__file__).resolve().is_relative_to(sys.prefix) "
+                        "for m in (pip,setuptools,ctypes,encodings))",
+                        TOOLS[name][2], tree], timeout=30, check=True)
+        return
+    if name == "perl":
+        subprocess.run([tree / "usr/bin/perl", "-MConfig", "-MExtUtils::MakeMaker", "-e",
+                        'die unless sprintf("%vd",$^V) eq $ARGV[0] && index($INC{"Config.pm"},$ARGV[1]) == 0',
+                        TOOLS[name][2], str(tree / "usr/") + "/"], timeout=20, check=True)
+        if not os.access(tree / "usr/bin/generate_uudmap", os.X_OK):
+            raise ValueError("缺少 generate_uudmap")
+        return
     programs = ["cmake", "ctest", "cpack"] if name == "cmake" else ["msgfmt", "xgettext", "msgmerge", "gettext"]
     for program in programs:
         version = subprocess.check_output([tree / "bin" / program, "--version"], timeout=10)
@@ -122,8 +171,20 @@ def collect(name, prefix):
     base = CACHE / name
     (base / "dest" / prefix.lstrip("/")).rename(base / "tree")
     data = verify(name)
+    if name == "perl":
+        smoke(name, prefix)
+    if name == "python3":
+        for module in ("pip", "setuptools"):
+            if not (base / "tree/lib/python3.11/site-packages" / module / "__init__.py").is_file():
+                raise ValueError(f"隔离副本缺少 {module}")
     smoke(name)
     (base / "manifest.json").write_text(json.dumps(data))
+    if name == "python3":
+        return
+    ready(name)
+
+
+def ready(name):
     log(name, "源码安装完成，独立安装树校验通过")
     output(name + "_ready", "true")
 
@@ -136,42 +197,71 @@ def enable(name):
         return
     base = CACHE / name
     prefix = Path.cwd() / "staging_dir" / host
+    original = recipe.read_text()
+    helper = 'python3 "$(GITHUB_WORKSPACE)/.github/host-cache.py"'
     if os.getenv(f"TR_{name.upper()}_HIT") == "true":
         verify(name, restored=True)
+        copy = f'mkdir -p "{prefix}"\n\tcp -a "{base}/tree/." "{prefix}/"'
+        prepare = "Host/Prepare = :"
+        install = copy
+        if name in ("python3", "perl"):
+            upstream = original.split("define Host/Install\n")[1].split("\nendef")[0]
+            if name == "python3":
+                # 仍由上游清理旧模块、应用 pip/setuptools 补丁并写入本轮标记。
+                # 重复安装时保留已有补丁标记对应的模块，避免用未打补丁的文件覆盖。
+                copy = copy.replace("cp -a", "cp -an")
+                install = upstream.replace("$(call Host/Install/Default)", copy).lstrip()
+            else:
+                # 保留当前源码提供的 relink 目录，沿用原有锁及静态扩展重链接。
+                prepare = ""
+                install = copy + "\n\t$(MAKE) -C " + upstream.split("$(MAKE) -C ", 1)[1]
+            install += f'\n\t{helper} smoke {name} "{prefix}"'
         # 只替换主机构建方法，保留依赖图、安装后钩子及本轮 make 生成的标记。
         block = f"""
-Host/Prepare = :
+{prepare}
 Hooks/HostConfigure/Pre := $(filter-out autoreconf_host,$(Hooks/HostConfigure/Pre))
 Host/Configure = :
 Host/Compile = :
 define Host/Install
 	python3 "$(GITHUB_WORKSPACE)/.github/host-cache.py" smoke {name}
-	mkdir -p "{prefix}"
-	cp -a "{base}/tree/." "{prefix}/"
+	{install}
 	python3 "$(GITHUB_WORKSPACE)/.github/host-cache.py" used {name} || true
 endef
 """
         log(name, f"精确命中并校验通过，等待安装 `{key}`")
     else:
-        # 原始安装先完成。二次安装仅负责收集，失败不会使正常编译失败。
+        # Python 在正式安装前隔离安装，避免 ensurepip 发现已安装版本后跳过写入。
+        # 其余工具在正式安装后收集。两种情况都不改变原始安装是否成功的判定。
+        hook = "HostCompile" if name == "python3" else "HostInstall"
         if base.exists():
             log(name, "恢复目录异常，跳过收集")
             return
         if name == "gettext":
             install = ("$(MAKE) -j1 -C $(HOST_BUILD_DIR) install SUBDIRS='$(PKG_SUBDIRS)' "
                        f'DESTDIR="{base}/dest" && ln -sf msgfmt "{base}/dest{prefix}/bin/gmsgfmt"')
-        else:
+        elif name == "cmake":
             install = f'DESTDIR="{base}/dest" $(NINJA) -C $(HOST_BUILD_DIR) install'
+        elif name == "perl":
+            install = (f'(cd "$(HOST_BUILD_DIR)" && ./miniperl installperl -destdir="{base}/dest")'
+                       f' && cp -p "$(HOST_BUILD_DIR)/generate_uudmap" "{base}/dest{prefix}/usr/bin/"')
+        else:
+            install = f'$(MAKE) -C "$(HOST_BUILD_DIR)" install DESTDIR="{base}/dest"'
         # 共享目录下重复执行 Host/Install 时不再收集。+ 保留 Ninja 的 jobserver 描述符。
         block = f"""
 define TR/Collect
 	+if [ ! -d "{base}" ]; then ( {install} && python3 "$(GITHUB_WORKSPACE)/.github/host-cache.py" collect {name} "{prefix}" ) || echo "Skipped {name} cache"; fi
 endef
-Hooks/HostInstall/Post += TR/Collect
+Hooks/{hook}/Post += TR/Collect
+"""
+        if name == "python3":
+            block += f"""
+define TR/CheckPython
+	[ ! -f "{base}/manifest.json" ] || {helper} python-ready "{prefix}" || echo "Skipped Python cache"
+endef
+Hooks/HostInstall/Post += TR/CheckPython
 """
         log(name, f"未命中，按需源码构建 `{key}`")
     marker = "$(eval $(call HostBuild))"
-    original = recipe.read_text()
     (TEMP / f"{name}.original").write_text(original)
     candidate = recipe.with_suffix(".tr-cache")
     candidate.write_text(original.replace(marker, "ifeq ($(TR_HOST_ACTIVE),1)\n" + block + "endif\n" + marker))
@@ -198,9 +288,15 @@ if __name__ == "__main__":
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 log(tool, f"缓存不可用，保留上游配方（{error}）")
     elif action == "check":
-        sys.exit(profile(Path(".config")) != json.loads((TEMP / "host-profile").read_text()))
+        threads = TEMP / "perl-threads"
+        mismatch = threads.exists() and (("CONFIG_PERL_THREADS=y" in Path(".config").read_text().splitlines())
+                                         != json.loads(threads.read_text()))
+        sys.exit(mismatch or profile(Path(".config")) != json.loads((TEMP / "host-profile").read_text()))
     elif action == "collect":
         collect(*args)
+    elif action == "python-ready":
+        smoke("python3", args[0])
+        ready("python3")
     elif action == "smoke":
         smoke(*args)
     elif action == "used":

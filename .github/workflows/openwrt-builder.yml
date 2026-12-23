@@ -57,9 +57,13 @@ env:
   GO_HOST_CACHE: /workdir/go-host-cache
   # 独立滚动保存 Go 构建数据，避免主机编译器精确命中后冻结新增条目。
   TR_GO_BUILD_CACHE: /workdir/go-build-cache
-  # 设为 0 可关闭 gettext-full Host 和 tools/cmake 复用，保留所有计时榜单及旧缓存。
+  # 设为 0 可关闭五项 Host 工具复用，保留所有计时榜单及旧缓存。
   ENABLE_HOST_TOOLS_CACHE: '1'
   TR_HOST_CACHE: /workdir/host-tools-cache
+  # 只清理本分支、同上游的 dl 快照。并发或远端写入未确认时跳过，设为 0 关闭清理。
+  ENABLE_DL_CACHE_CLEANUP: '1'
+  # 至少保留最新两份；当前恢复或并发保护可能使实际数量临时增加。
+  DL_CACHE_KEEP: '2'
   REPO_URL: ${{ github.event.inputs.repo || github.event.client_payload.repo }}
   REPO_BRANCH: openwrt-24.10-6.6
   REPO_COMMIT: ${{ github.event.inputs.commit }}
@@ -367,7 +371,7 @@ jobs:
           {
             echo "### ⚙️ 构建缓存与运行环境"
             echo
-            echo "- 缓存恢复总耗时约 ${elapsed}s，编译缓存：$hit"
+            echo "- ccache 和下载缓存恢复约 ${elapsed}s，编译缓存：$hit"
             echo "- 编译请求键：\`$PRIMARY_KEY\`"
             echo "- 编译恢复键：\`${MATCHED_KEY:-无}\`"
             echo "- 下载恢复键（最新快照）：\`${DL_KEY:-无}\`"
@@ -381,16 +385,29 @@ jobs:
           ccache --set-config=compression=true
           ccache -z
 
+      - name: 📥 Snapshot restored downloads
+        continue-on-error: true
+        run: |
+          mkdir -p /workdir/openwrt/dl
+          cd /workdir/openwrt/dl
+          python3 "$GITHUB_WORKSPACE/.github/workflow-report.py" start
+
       - name: 🧬 Update & Install feeds
         run: |
           cd openwrt
           [ -e $GITHUB_WORKSPACE/$FEEDS_CONF ] && mv $GITHUB_WORKSPACE/$FEEDS_CONF feeds.conf.default
+          started=$SECONDS
           chmod +x $GITHUB_WORKSPACE/$DIY_P1_SH
           $GITHUB_WORKSPACE/$DIY_P1_SH
+          diy1=$((SECONDS - started))
+          started=$SECONDS
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+          feeds=$((SECONDS - started))
+          started=$SECONDS
           chmod +x $GITHUB_WORKSPACE/$DIY_P2_SH
           $GITHUB_WORKSPACE/$DIY_P2_SH
+          echo "DIY 第一阶段 ${diy1}s，feeds 更新和安装 ${feeds}s，DIY 第二阶段 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 🔎 Record upstream revision and check MTK WiFi patches
         working-directory: /workdir/openwrt
@@ -501,7 +518,7 @@ jobs:
           key: gocache-${{ steps.go_key.outputs.key }}-latest
           restore-keys: gocache-${{ steps.go_key.outputs.key }}-
 
-      # 两个工具单独精确恢复，不使用相近版本的可执行文件。
+      # 各主机工具单独精确恢复，不使用相近版本的可执行文件。
       - name: 🔑 Prepare host tool keys
         id: host_keys
         if: env.ENABLE_HOST_TOOLS_CACHE == '1'
@@ -527,13 +544,46 @@ jobs:
           path: ${{ env.TR_HOST_CACHE }}/cmake
           key: ${{ steps.host_keys.outputs.cmake }}
 
+      - name: 📦 Restore libunistring host
+        id: libunistring_restore
+        if: steps.host_keys.outputs.libunistring != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/libunistring
+          key: ${{ steps.host_keys.outputs.libunistring }}
+
+      - name: 📦 Restore python3 host
+        id: python3_restore
+        if: steps.host_keys.outputs.python3 != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/python3
+          key: ${{ steps.host_keys.outputs.python3 }}
+
+      - name: 📦 Restore perl host
+        id: perl_restore
+        if: steps.host_keys.outputs.perl != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/perl
+          key: ${{ steps.host_keys.outputs.perl }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         env:
           TR_GETTEXT_KEY: ${{ steps.host_keys.outputs.gettext }}
           TR_CMAKE_KEY: ${{ steps.host_keys.outputs.cmake }}
+          TR_LIBUNISTRING_KEY: ${{ steps.host_keys.outputs.libunistring }}
+          TR_PYTHON3_KEY: ${{ steps.host_keys.outputs.python3 }}
+          TR_PERL_KEY: ${{ steps.host_keys.outputs.perl }}
           TR_GETTEXT_HIT: ${{ steps.gettext_restore.outputs.cache-hit }}
           TR_CMAKE_HIT: ${{ steps.cmake_restore.outputs.cache-hit }}
+          TR_LIBUNISTRING_HIT: ${{ steps.libunistring_restore.outputs.cache-hit }}
+          TR_PYTHON3_HIT: ${{ steps.python3_restore.outputs.cache-hit }}
+          TR_PERL_HIT: ${{ steps.perl_restore.outputs.cache-hit }}
           TR_RUST_KEY: ${{ steps.rust_key.outputs.key }}
           TR_RUST_HIT: ${{ steps.rust_restore.outputs.cache-hit == 'true' || steps.rust_old.outputs.cache-hit == 'true' }}
           TR_RUST_LEGACY: ${{ steps.rust_old.outputs.cache-hit == 'true' && steps.rust_key.outputs.legacy || '' }}
@@ -555,7 +605,8 @@ jobs:
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
           host_cache="$GITHUB_WORKSPACE/.github/host-cache.py"
-          if [ -n "$TR_GETTEXT_KEY$TR_CMAKE_KEY" ]; then
+          host_keys="$TR_GETTEXT_KEY$TR_CMAKE_KEY$TR_PYTHON3_KEY$TR_PERL_KEY$TR_LIBUNISTRING_KEY"
+          if [ -n "$host_keys" ]; then
             python3 "$host_cache" enable || echo "::warning::Host cache unavailable"
           fi
           # 每次运行只接入一次，后续机型沿用 make 自身的增量判断。
@@ -607,12 +658,12 @@ jobs:
             export TR_PACKAGE_TIMES="$RUNNER_TEMP/package-times-$DEV.tsv"
             # 只有实际配置匹配时才接管主机工具，机型切换时不重放缓存或清空 staging。
             export TR_HOST_DEVICE="$DEV"
-            if [ -n "${TR_GETTEXT_KEY:-}${TR_CMAKE_KEY:-}" ] && python3 "$host_cache" check; then
+            if [ -n "$host_keys" ] && python3 "$host_cache" check; then
               export TR_HOST_ACTIVE=1
-            elif [ -n "${TR_GETTEXT_KEY:-}${TR_CMAKE_KEY:-}" ]; then
+            elif [ -n "$host_keys" ]; then
               python3 "$host_cache" reset
               echo "host_fallback=true" >> "$GITHUB_OUTPUT"
-              unset TR_GETTEXT_KEY TR_CMAKE_KEY
+              host_keys=""
             fi
             if make -j$(nproc) CC="ccache gcc" CXX="ccache g++"; then
               parallel_time=$((SECONDS - started))
@@ -621,7 +672,8 @@ jobs:
               echo "⚠️ Multi-threaded failed, retrying single-threaded..."
               if [ "${TR_HOST_ACTIVE:-}" = 1 ]; then
                 python3 "$host_cache" reset
-                unset TR_HOST_ACTIVE TR_GETTEXT_KEY TR_CMAKE_KEY
+                unset TR_HOST_ACTIVE
+                host_keys=""
                 echo "host_fallback=true" >> "$GITHUB_OUTPUT"
               fi
               started=$SECONDS
@@ -637,10 +689,13 @@ jobs:
 
             echo "✅ $DEV build finished."
             df -hT /workdir
+            started=$SECONDS
 
             # 下一机型会复用或覆盖当前构建目录，必须在循环内完成核对。
             python3 -B "$GITHUB_WORKSPACE/.github/mtwifi-check.py" "$DEV" \
               | tee -a "$RUNNER_TEMP/upstream-summary.md" "$GITHUB_STEP_SUMMARY"
+            verified=$((SECONDS - started))
+            started=$SECONDS
 
             # ============================================================
             # 6. Collect packages selected as <M>
@@ -832,6 +887,7 @@ jobs:
                 --output "$GITHUB_WORKSPACE/firmware_collection" \
                 --device "$DEV"
 
+            echo "$DEV 无线校验 ${verified}s，IPK 收集和归档 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
             echo "::endgroup::"
           done
 
@@ -839,12 +895,14 @@ jobs:
           # 7. Collect firmware images
           # ============================================================
           echo "📥 Collecting firmware artifacts"
+          started=$SECONDS
 
           find bin/targets/ \
               -type f \
               -name "*sysupgrade.bin" \
               -exec cp -f {} "$GITHUB_WORKSPACE/firmware_collection/" \;
 
+          echo "固件镜像收集 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
           echo "status=success" >> $GITHUB_OUTPUT
 
       # 只有本次完整构建成功且确实新生成了分发包才保存。并发写入或缓存服务失败不阻断发布。
@@ -907,12 +965,39 @@ jobs:
           path: ${{ env.TR_HOST_CACHE }}/cmake
           key: ${{ steps.host_keys.outputs.cmake }}
 
+      - name: 💾 Save libunistring host
+        id: libunistring_save
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.host_fallback != 'true' && steps.compile.outputs.libunistring_ready == 'true' && steps.libunistring_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/libunistring
+          key: ${{ steps.host_keys.outputs.libunistring }}
+
+      - name: 💾 Save python3 host
+        id: python3_save
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.host_fallback != 'true' && steps.compile.outputs.python3_ready == 'true' && steps.python3_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/python3
+          key: ${{ steps.host_keys.outputs.python3 }}
+
+      - name: 💾 Save perl host
+        id: perl_save
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.host_fallback != 'true' && steps.compile.outputs.perl_ready == 'true' && steps.perl_restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.TR_HOST_CACHE }}/perl
+          key: ${{ steps.host_keys.outputs.perl }}
+
       - name: 🛠️ Report host tools
         if: always() && env.ENABLE_HOST_TOOLS_CACHE == '1'
         continue-on-error: true
         run: |
           {
-            echo '### 🛠️ gettext-full Host 与 tools/cmake 缓存'
+            echo '### 🛠️ 主机工具缓存（gettext-full、CMake、libunistring、Python、Perl）'
             echo
             if [ -s "$RUNNER_TEMP/host-events" ]; then
               cat "$RUNNER_TEMP/host-events"
@@ -920,7 +1005,7 @@ jobs:
               echo '本轮无缓存接入记录。'
             fi
             echo
-            echo '保存步骤：gettext ${{ steps.gettext_save.outcome }}，cmake ${{ steps.cmake_save.outcome }}。实际写入见步骤日志。'
+            echo '保存步骤：gettext ${{ steps.gettext_save.outcome }}，cmake ${{ steps.cmake_save.outcome }}，libunistring ${{ steps.libunistring_save.outcome }}，Python ${{ steps.python3_save.outcome }}，Perl ${{ steps.perl_save.outcome }}。实际写入见步骤日志。'
           } >> "$GITHUB_STEP_SUMMARY"
 
       # 全部机型共用一份下载目录。只比较文件名与字节数，避免额外读完整个目录。
@@ -935,12 +1020,7 @@ jobs:
         run: |
           date +%s > "$RUNNER_TEMP/cache-save-start"
           cd /workdir/openwrt/dl
-          digest=$(find . -type f -printf '%P %s\0' | LC_ALL=C sort -z | sha256sum | cut -d ' ' -f1)
-          if [ "$PREFIX$digest" != "$RESTORED" ]; then
-            echo "key=$PREFIX$digest" >> "$GITHUB_OUTPUT"
-          else
-            echo "下载清单未变化，跳过重复保存。" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          python3 "$GITHUB_WORKSPACE/.github/workflow-report.py" compare
 
       # 编译和收集成功后分别保存，某一类失败或并发抢占不影响另一类及后续发布。
       - name: 💾 Save compiler cache
@@ -966,7 +1046,22 @@ jobs:
         continue-on-error: true
         run: |
           elapsed=$(( $(date +%s) - $(cat "$RUNNER_TEMP/cache-save-start") ))
-          echo "缓存保存约 ${elapsed}s。编译步骤 ${{ steps.save_cc.outcome }}，下载缓存步骤 ${{ steps.save_dl.outcome }}，实际写入结果见各步骤日志。" >> "$GITHUB_STEP_SUMMARY"
+          echo "ccache 和下载缓存保存约 ${elapsed}s。编译步骤 ${{ steps.save_cc.outcome }}，下载缓存步骤 ${{ steps.save_dl.outcome }}，实际写入结果见各步骤日志。" >> "$GITHUB_STEP_SUMMARY"
+
+      # 即使清单未变也可收敛历史快照。API 异常、抢占或保存失败均不影响发布。
+      - name: 🧹 Retain download snapshots
+        if: >-
+          env.ENABLE_DL_CACHE_CLEANUP == '1' && steps.compile.outputs.status == 'success' &&
+          steps.dl_snapshot.outputs.current != '' &&
+          (steps.save_dl.outcome == 'success' || steps.dl_snapshot.outputs.key == '')
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ steps.keys.outputs.dl }}
+          CURRENT: ${{ steps.dl_snapshot.outputs.current }}
+          RESTORED: ${{ steps.dl.outputs.cache-matched-key }}
+        run: python3 .github/workflow-report.py cleanup
 
       - name: 🪄 Upload Binaries (Artifacts)
         uses: actions/upload-artifact@v6
@@ -1441,3 +1536,11 @@ jobs:
         with:
           retain_days: 0
           keep_minimum_runs: 9
+
+      - name: ⏱️ Report workflow step durations
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflow-report.py timing
