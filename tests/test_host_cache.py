@@ -8,6 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 GO = ROOT / ".github/go-cache.py"
+HOST = ROOT / ".github/host-cache.py"
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("make"), "Linux build tests")
@@ -73,3 +74,53 @@ print $condition;
             self.assertEqual(self.cmd("perl", script, name, "1", "!riscv64"), "!PACKAGE_luajit2")
             self.assertEqual(self.cmd("perl", script, name, "0", "!riscv64"),
                              "PACKAGE_luajit2<PACKAGE_" + name)
+
+    def test_perl_collection_retry_and_reuse(self):
+        build = self.root / "build"
+        build.mkdir()
+        prefix = self.root / "staging_dir/hostpkg"
+        cache = self.root / "host-cache"
+        self.env.update(RUNNER_TEMP=str(self.root), TR_HOST_CACHE=str(cache),
+                        TR_PERL_KEY="test", TR_HOST_DEVICE="256M")
+        installer = build / "miniperl"
+        installer.write_text("""#!/bin/sh
+test "$1" = installperl || exit 1
+case "$2" in
+    --destdir=*) ;;
+    *) echo "Unknown option: $2"; exit 2 ;;
+esac
+echo "模拟隔离安装失败" >&2
+exit 3
+""")
+        installer.chmod(0o755)
+        args = (sys.executable, HOST, "perl-collect", build, prefix)
+        self.cmd(*args)
+        self.assertFalse((cache / "perl").exists())
+        self.assertFalse((self.root / "outputs").exists())
+        report = (self.root / "host-events").read_text()
+        self.assertIn("隔离安装退出码 3", report)
+        self.assertIn("模拟隔离安装失败", report)
+
+        # 第二机型允许重试同一份归档，成功后再次调用不会覆盖已有结果。
+        installer.write_text(f"""#!/bin/sh
+case "$2" in
+    --destdir=*) dest=${{2#--destdir=}} ;;
+    *) exit 2 ;;
+esac
+mkdir -p "$dest{prefix}/usr/bin"
+cp /bin/true "$dest{prefix}/usr/bin/perl"
+""")
+        shutil.copy2("/bin/true", build / "generate_uudmap")
+        (prefix / "usr/bin").mkdir(parents=True)
+        shutil.copy2("/bin/true", prefix / "usr/bin/perl")
+        shutil.copy2("/bin/true", prefix / "usr/bin/generate_uudmap")
+        self.env["TR_HOST_DEVICE"] = "128M"
+        self.cmd(*args)
+        manifest = cache / "perl/manifest.json"
+        self.assertTrue(manifest.is_file())
+        self.assertEqual((self.root / "outputs").read_text(), "perl_ready=true\n")
+        original = manifest.read_bytes()
+        installer.unlink()
+        self.cmd(*args)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual((self.root / "outputs").read_text(), "perl_ready=true\n")

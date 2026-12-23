@@ -134,6 +134,19 @@ def verify(name, *, restored=False):
     return data
 
 
+def perl_command(stage, args, **kwargs):
+    # 默认 make 会隐藏成功任务的输出，将失败原因带入摘要，同时限制输出长度。
+    try:
+        result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"{stage}：{error}") from error
+    if result.returncode:
+        lines = result.stdout.strip().splitlines()
+        detail = " | ".join(lines if len(lines) <= 12 else lines[:6] + ["..."] + lines[-6:])
+        raise ValueError(f"{stage}退出码 {result.returncode}：{detail[:2000]}")
+
+
 def smoke(name, prefix=None):
     # 等 make 构建好主机依赖库再试运行。失败时触发工作流原有的源码重试。
     tree = Path(prefix) if prefix else CACHE / name / "tree"
@@ -153,11 +166,17 @@ def smoke(name, prefix=None):
                         TOOLS[name][2], tree], timeout=30, check=True)
         return
     if name == "perl":
-        subprocess.run([tree / "usr/bin/perl", "-MConfig", "-MExtUtils::MakeMaker", "-e",
-                        'die unless sprintf("%vd",$^V) eq $ARGV[0] && index($INC{"Config.pm"},$ARGV[1]) == 0',
-                        TOOLS[name][2], str(tree / "usr/") + "/"], timeout=20, check=True)
+        # 清除外部 Perl 库路径，验证解释器实际从本次安装树加载核心模块。
+        env = {k: v for k, v in os.environ.items() if k not in ("PERL5LIB", "PERLLIB", "PERL5OPT")}
+        perl_command(f"Perl 运行校验 ({tree})", [
+            tree / "usr/bin/perl", "-MCwd=abs_path", "-MConfig", "-MExtUtils::MakeMaker", "-e",
+            'die "Perl version: $^V, expected $ARGV[0]" unless sprintf("%vd",$^V) eq $ARGV[0];'
+            'for my $module ("Config.pm", "ExtUtils/MakeMaker.pm") {'
+            'my $path = abs_path($INC{$module});'
+            'die "$module loaded from $path, expected $ARGV[1]" unless index($path,$ARGV[1]) == 0;}',
+            TOOLS[name][2], str((tree / "usr").resolve()) + "/"], timeout=20, env=env)
         if not os.access(tree / "usr/bin/generate_uudmap", os.X_OK):
-            raise ValueError("缺少 generate_uudmap")
+            raise ValueError(f"缺少或不可执行：{tree / 'usr/bin/generate_uudmap'}")
         return
     programs = ["cmake", "ctest", "cpack"] if name == "cmake" else ["msgfmt", "xgettext", "msgmerge", "gettext"]
     for program in programs:
@@ -187,6 +206,33 @@ def collect(name, prefix):
 def ready(name):
     log(name, "源码安装完成，独立安装树校验通过")
     output(name + "_ready", "true")
+
+
+def collect_perl(build_dir, prefix):
+    base = CACHE / "perl"
+    # 同一工作流的多个机型共享目录。已有归档时不重复收集，失败只清除本次创建的副本。
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        base.mkdir()
+    except FileExistsError:
+        return
+    except OSError as error:
+        log("perl", f"{os.environ['TR_HOST_DEVICE']} 无法创建收集目录：{error}；继续使用上游安装结果")
+        return
+    stage = "隔离安装"
+    try:
+        # Perl 5.40.5 的 Getopt::Long 禁用了长参数的单横线等号形式。
+        # --destdir=... 只安装基础解释器及核心库，保留上游在共享目录中的扩展重链接流程。
+        perl_command(stage, ["./miniperl", "installperl", f"--destdir={base / 'dest'}"],
+                     cwd=build_dir, timeout=180)
+        stage = "收集 generate_uudmap"
+        shutil.copy2(Path(build_dir) / "generate_uudmap",
+                     base / "dest" / prefix.lstrip("/") / "usr/bin/")
+        stage = "安装树完整性及运行校验"
+        collect("perl", prefix)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        log("perl", f"{os.environ['TR_HOST_DEVICE']} 缓存收集失败（{stage}）：{error}；继续使用上游安装结果")
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def enable(name):
@@ -242,12 +288,19 @@ endef
         elif name == "cmake":
             install = f'DESTDIR="{base}/dest" $(NINJA) -C $(HOST_BUILD_DIR) install'
         elif name == "perl":
-            install = (f'(cd "$(HOST_BUILD_DIR)" && ./miniperl installperl -destdir="{base}/dest")'
-                       f' && cp -p "$(HOST_BUILD_DIR)/generate_uudmap" "{base}/dest{prefix}/usr/bin/"')
+            install = f'{helper} perl-collect "$(HOST_BUILD_DIR)" "{prefix}"'
         else:
             install = f'$(MAKE) -C "$(HOST_BUILD_DIR)" install DESTDIR="{base}/dest"'
-        # 共享目录下重复执行 Host/Install 时不再收集。+ 保留 Ninja 的 jobserver 描述符。
-        block = f"""
+        if name == "perl":
+            block = f"""
+define TR/Collect
+	{install}
+endef
+Hooks/{hook}/Post += TR/Collect
+"""
+        else:
+            # 共享目录下重复执行 Host/Install 时不再收集。+ 保留 Ninja 的 jobserver 描述符。
+            block = f"""
 define TR/Collect
 	+if [ ! -d "{base}" ]; then ( {install} && python3 "$(GITHUB_WORKSPACE)/.github/host-cache.py" collect {name} "{prefix}" ) || echo "Skipped {name} cache"; fi
 endef
@@ -294,11 +347,18 @@ if __name__ == "__main__":
         sys.exit(mismatch or profile(Path(".config")) != json.loads((TEMP / "host-profile").read_text()))
     elif action == "collect":
         collect(*args)
+    elif action == "perl-collect":
+        collect_perl(*args)
     elif action == "python-ready":
         smoke("python3", args[0])
         ready("python3")
     elif action == "smoke":
-        smoke(*args)
+        try:
+            smoke(*args)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if args[0] == "perl":
+                log("perl", f"{os.environ['TR_HOST_DEVICE']} 缓存安装校验失败：{error}；交由上游源码重试")
+            raise
     elif action == "used":
         log(args[0], os.environ["TR_HOST_DEVICE"] + " 已安装缓存工具")
     elif action == "reset":
