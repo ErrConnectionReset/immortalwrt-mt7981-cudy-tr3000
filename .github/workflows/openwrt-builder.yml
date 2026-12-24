@@ -270,24 +270,76 @@ jobs:
           name: menuconfig-config
           path: ${{ github.workspace }}/config
 
+      - name: 📏 Check build disk space
+        id: disk_plan
+        run: |
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$GROUPS" /workdir
+          # #50 单机型实际消耗约 37 GiB。多机型共享编译目录，预留额外增长空间。
+          target=70
+          [ "$DEVICE_INPUT" != all ] || target=95
+          available=$(df -B1 --output=avail /workdir | tail -1)
+          printf '%s\n' "$available" > "$RUNNER_TEMP/disk-before"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          if (( available < target * 1024**3 )); then
+            echo "cleanup=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cleanup=false" >> "$GITHUB_OUTPUT"
+            echo "构建磁盘空间充足，跳过清理。"
+          fi
+
       - name: 🪠 Free Disk Space
+        if: steps.disk_plan.outputs.cleanup == 'true'
         uses: jlumbroso/free-disk-space@main
         with:
-          preinstalled-runtimes: true
+          preinstalled-runtimes: false
           android: true
           dotnet: true
           haskell: true
-          large-packages: true
+          # 禁止批量 apt remove/autoremove，避免 clang、LLVM 等依赖被移除后又安装。
+          large-packages: false
           docker-images: true
-          swap-storage: true
+          swap-storage: false
+
+      - name: 📏 Check remaining disk space
+        id: disk_after_light
+        run: |
+          available=$(df -B1 --output=avail /workdir | tail -1)
+          if (( available < ${{ steps.disk_plan.outputs.target }} * 1024**3 )); then
+            echo "cleanup=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 🪠 Free additional disk space
+        if: steps.disk_after_light.outputs.cleanup == 'true'
+        uses: jlumbroso/free-disk-space@main
+        with:
+          preinstalled-runtimes: true
+          android: false
+          dotnet: false
+          haskell: false
+          large-packages: false
+          docker-images: false
+          swap-storage: false
+
+      - name: 📊 Report disk preparation
+        run: |
+          before=$(cat "$RUNNER_TEMP/disk-before")
+          after=$(df -B1 --output=avail /workdir | tail -1)
+          target=${{ steps.disk_plan.outputs.target }}
+          {
+            echo "### 💽 自适应磁盘清理"
+            echo
+            awk -v b="$before" -v a="$after" -v t="$target" 'BEGIN {printf "- 清理前 %.2f GiB → 清理后 %.2f GiB，净释放 %.2f GiB，规划目标 %d GiB。\n", b/2^30,a/2^30,(a-b)/2^30,t}'
+            echo "- 分级清理：常规 ${{ steps.disk_plan.outputs.cleanup }}，额外 ${{ steps.disk_after_light.outputs.cleanup == 'true' }}。"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if (( after < target * 1024**3 )); then
+            echo "::warning::磁盘余量低于规划目标，构建期间继续监测实际余量。"
+          fi
 
       - name: 🛠️ Init Environment
         run: |
-          sudo -E apt-get -qq update
-          sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
-          sudo timedatectl set-timezone "$TZ"
-          sudo mkdir -p /workdir
-          sudo chown $USER:$GROUPS /workdir
+          bash .github/runner-prepare.sh ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
 
       - name: 🪜 Clone source code
         working-directory: /workdir
@@ -605,6 +657,25 @@ jobs:
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
           host_cache="$GITHUB_WORKSPACE/.github/host-cache.py"
+          # 仅用当前 Runner 的临时目录记录数据。多机型共用采样进程，不跨 Workflow 共享。
+          disk_metrics="$GITHUB_WORKSPACE/.github/disk-metrics.py"
+          disk_phase="$RUNNER_TEMP/disk-phase"
+          : > "$RUNNER_TEMP/disk-samples.tsv"
+          echo "构建准备" > "$disk_phase"
+          python3 "$disk_metrics" sample "构建准备" || true
+          python3 "$disk_metrics" monitor "$disk_phase" "$$" &
+          disk_pid=$!
+          timing_instrumented=false
+          finish_metrics() {
+            kill "$disk_pid" 2>/dev/null || true
+            wait "$disk_pid" 2>/dev/null || true
+            python3 "$disk_metrics" sample "$(cat "$disk_phase")" || true
+            python3 "$disk_metrics" report || echo "::warning::Disk metrics unavailable"
+            if [ "$timing_instrumented" = true ]; then
+              cp -p "$RUNNER_TEMP/time.pl.original" scripts/time.pl || true
+            fi
+          }
+          trap finish_metrics EXIT
           host_keys="$TR_GETTEXT_KEY$TR_CMAKE_KEY$TR_PYTHON3_KEY$TR_PERL_KEY$TR_LIBUNISTRING_KEY"
           if [ -n "$host_keys" ]; then
             python3 "$host_cache" enable || echo "::warning::Host cache unavailable"
@@ -615,11 +686,15 @@ jobs:
           fi
           # 仅在上游计时脚本格式匹配且 Perl 语法检查通过时启用，退出时还原。
           if python3 "$metrics" instrument; then
-            trap 'cp -p "$RUNNER_TEMP/time.pl.original" scripts/time.pl || true' EXIT
+            timing_instrumented=true
           else
             echo "::warning::Package timing unavailable, continuing normal build"
           fi
           for DEV in $DEVICES; do
+            # 原子更新阶段名，避免采样进程恰好读取到空文件。
+            echo "$DEV" > "$disk_phase.next"
+            mv "$disk_phase.next" "$disk_phase"
+            python3 "$disk_metrics" sample "$DEV" || true
             echo "::group::🚀 Building $DEV"
             
             # 2. 设置当前设备配置文件
@@ -902,6 +977,7 @@ jobs:
                 --device "$DEV"
 
             echo "$DEV 无线校验 ${verified}s，IPK 收集和归档 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
+            python3 "$disk_metrics" sample "$DEV" || true
             echo "::endgroup::"
           done
 
@@ -909,6 +985,9 @@ jobs:
           # 7. Collect firmware images
           # ============================================================
           echo "📥 Collecting firmware artifacts"
+          echo "固件收集" > "$disk_phase.next"
+          mv "$disk_phase.next" "$disk_phase"
+          python3 "$disk_metrics" sample "固件收集" || true
           started=$SECONDS
 
           find bin/targets/ \
