@@ -60,6 +60,8 @@ env:
   # 设为 0 可关闭五项 Host 工具复用，保留所有计时榜单及旧缓存。
   ENABLE_HOST_TOOLS_CACHE: '1'
   TR_HOST_CACHE: /workdir/host-tools-cache
+  # 两层安装树仅精确复用。设为 0 可关闭，保留现有专项缓存及原始构建。
+  ENABLE_STAGE_CACHE: '1'
   # 只清理本分支、同上游的 dl 快照。并发或远端写入未确认时跳过，设为 0 关闭清理。
   ENABLE_DL_CACHE_CLEANUP: '1'
   # 至少保留最新两份；当前恢复或并发保护可能使实际数量临时增加。
@@ -623,6 +625,31 @@ jobs:
           path: ${{ env.TR_HOST_CACHE }}/perl
           key: ${{ steps.host_keys.outputs.perl }}
 
+      - name: 🔑 Prepare tools and toolchain cache keys
+        id: stage_keys
+        if: env.ENABLE_STAGE_CACHE == '1'
+        continue-on-error: true
+        working-directory: /workdir/openwrt
+        run: python3 "$GITHUB_WORKSPACE/.github/stage-cache.py" prepare
+
+      - name: 📦 Restore tools stage
+        id: stage_tools
+        if: steps.stage_keys.outputs.tools != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-stage-cache/tools
+          key: ${{ steps.stage_keys.outputs.tools }}
+
+      - name: 📦 Restore cross toolchain stage
+        id: stage_toolchain
+        if: steps.stage_keys.outputs.toolchain != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-stage-cache/toolchain
+          key: ${{ steps.stage_keys.outputs.toolchain }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         env:
@@ -642,6 +669,10 @@ jobs:
           TR_GO_KEY: ${{ steps.go_key.outputs.key }}
           TR_GO_HIT: ${{ steps.go_restore.outputs.cache-hit }}
           TR_GO_SNAPSHOT: ${{ steps.go_build.outputs.cache-matched-key }}
+          TR_STAGE_TOOLS_KEY: ${{ steps.stage_keys.outputs.tools }}
+          TR_STAGE_TOOLCHAIN_KEY: ${{ steps.stage_keys.outputs.toolchain }}
+          TR_STAGE_TOOLS_HIT: ${{ steps.stage_tools.outputs.cache-hit }}
+          TR_STAGE_TOOLCHAIN_HIT: ${{ steps.stage_toolchain.outputs.cache-hit }}
         run: |
           # 1. 确定编译列表
           if [ "${DEVICE_INPUT}" = "all" ]; then
@@ -657,6 +688,7 @@ jobs:
           # 性能统计只追加到 Actions Summary，不进入 Release 的上游或配置对比文件。
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
           host_cache="$GITHUB_WORKSPACE/.github/host-cache.py"
+          stage_cache="$GITHUB_WORKSPACE/.github/stage-cache.py"
           # 仅用当前 Runner 的临时目录记录数据。多机型共用采样进程，不跨 Workflow 共享。
           disk_metrics="$GITHUB_WORKSPACE/.github/disk-metrics.py"
           disk_phase="$RUNNER_TEMP/disk-phase"
@@ -674,8 +706,18 @@ jobs:
             if [ "$timing_instrumented" = true ]; then
               cp -p "$RUNNER_TEMP/time.pl.original" scripts/time.pl || true
             fi
+            if [ -f "$RUNNER_TEMP/stage-subdir.original" ]; then
+              python3 "$stage_cache" finish || echo "::warning::Stage cache cleanup unavailable"
+              cp -p "$RUNNER_TEMP/stage-subdir.original" include/subdir.mk || true
+            fi
           }
           trap finish_metrics EXIT
+          if [ -n "$TR_STAGE_TOOLS_KEY$TR_STAGE_TOOLCHAIN_KEY" ]; then
+            python3 "$stage_cache" instrument || echo "::warning::Stage cache unavailable"
+            if [ -f "$RUNNER_TEMP/stage-subdir.original" ]; then
+              export TR_STAGE_ACTIVE=1
+            fi
+          fi
           host_keys="$TR_GETTEXT_KEY$TR_CMAKE_KEY$TR_PYTHON3_KEY$TR_PERL_KEY$TR_LIBUNISTRING_KEY"
           if [ -n "$host_keys" ]; then
             python3 "$host_cache" enable || echo "::warning::Host cache unavailable"
@@ -758,6 +800,11 @@ jobs:
                   | sed -e 's/\&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
                 printf '</pre>\n'
               } >> "$GITHUB_STEP_SUMMARY"
+              if [ "${TR_STAGE_ACTIVE:-}" = 1 ]; then
+                python3 "$stage_cache" reset || exit 1
+                unset TR_STAGE_ACTIVE
+                echo "stage_fallback=true" >> "$GITHUB_OUTPUT"
+              fi
               if [ "${TR_HOST_ACTIVE:-}" = 1 ]; then
                 echo "⚠️ 恢复原始主机工具配方，重试时可能从源码重建已命中的工具"
                 python3 "$host_cache" reset
@@ -770,7 +817,7 @@ jobs:
               retry_time=$((SECONDS - started))
             fi
 
-            unset TR_PACKAGE_TIMES TR_HOST_ACTIVE
+            unset TR_PACKAGE_TIMES TR_HOST_ACTIVE TR_STAGE_ACTIVE
             # 单线程兜底失败时也先记录耗时，再按原逻辑终止构建。
             python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
               || echo "::warning::Cannot report build metrics for $DEV"
@@ -997,6 +1044,36 @@ jobs:
 
           echo "固件镜像收集 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
           echo "status=success" >> $GITHUB_OUTPUT
+
+      # 整轮成功才发布新归档。并发 Runner 各自隔离，缓存写入竞争不阻断固件发布。
+      - name: 💾 Save tools stage
+        id: save_stage_tools
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.stage_fallback != 'true' && steps.compile.outputs.tools_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-stage-cache/tools
+          key: ${{ steps.stage_keys.outputs.tools }}
+
+      - name: 💾 Save cross toolchain stage
+        id: save_stage_toolchain
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.stage_fallback != 'true' && steps.compile.outputs.toolchain_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-stage-cache/toolchain
+          key: ${{ steps.stage_keys.outputs.toolchain }}
+
+      - name: 🧰 Report tools and toolchain cache
+        if: always() && env.ENABLE_STAGE_CACHE == '1'
+        continue-on-error: true
+        env:
+          TOOLS_SAVE: ${{ steps.save_stage_tools.outcome }}
+          TOOLCHAIN_SAVE: ${{ steps.save_stage_toolchain.outcome }}
+        run: |
+          python3 .github/stage-cache.py report
+          printf '\n保存步骤结果：tools `%s`，toolchain `%s`。远端写入结果见保存步骤日志。\n' \
+            "$TOOLS_SAVE" "$TOOLCHAIN_SAVE" >> "$GITHUB_STEP_SUMMARY"
 
       # 只有本次完整构建成功且确实新生成了分发包才保存。并发写入或缓存服务失败不阻断发布。
       - name: 🦀 Report Rust host cache
