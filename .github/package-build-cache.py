@@ -138,7 +138,10 @@ endef
 
 def instrument():
     for kind, link in RECIPES.items():
-        if not key(kind) or not eligible(kind):
+        if not key(kind):
+            continue
+        if not eligible(kind):
+            log(f"{kind}：当前配方与准备阶段不匹配，未接入缓存。")
             continue
         path = link.resolve()
         backup = TEMP / ("original-" + kind + "-recipe")
@@ -148,6 +151,8 @@ def instrument():
             candidate.write_text(edit_recipe(kind, path.read_text()))
             shutil.copymode(path, candidate)
             candidate.replace(path)
+            if kind == "ruby":
+                log("Ruby Host：已接入配方，等待 OpenWrt 调度。")
         finally:
             candidate.unlink(missing_ok=True)
 
@@ -188,57 +193,79 @@ def tree_manifest(root, kind):
     return signature(entries)
 
 
-def ruby_smoke(tree, prefix):
+def ruby_command(stage, command, **kwargs):
+    # OpenWrt 会隐藏成功 Host 任务的输出，将失败阶段、退出码和末尾诊断保留到汇总。
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace", close_fds=False, **kwargs)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"{stage}：{error}") from error
+    if result.returncode:
+        detail = " | ".join(result.stdout.strip().splitlines()[-12:])[-2400:]
+        raise ValueError(f"{stage}退出码 {result.returncode}：{detail or '无子进程输出'}")
+
+
+def ruby_smoke(tree):
     env = {name: value for name, value in os.environ.items() if name not in ("RUBYLIB", "RUBYOPT", "GEM_HOME", "GEM_PATH")}
-    libs = sorted((tree / "lib/ruby").glob("[0-9]*"))
+    libs = sorted(p for p in (tree / "lib/ruby").glob("[0-9]*") if p.is_dir())
     for directory in libs:
         paths = [directory, *sorted(p for p in directory.iterdir() if p.is_dir() and (p / "rbconfig.rb").is_file())]
         env["RUBYLIB"] = os.pathsep.join(map(str, paths))
-        subprocess.run([tree / "bin/ruby", "--disable-gems", "-rpsych", "-rrbconfig", "-e",
-                        "abort unless RbConfig::CONFIG.fetch('prefix') == ARGV.fetch(0); "
-                        "abort unless %w[psych rbconfig].all? { |m| "
-                        "f=$LOADED_FEATURES.find { |p| p.end_with?('/'+m+'.rb') }; "
-                        "f && File.realpath(f).start_with?(ARGV.fetch(1) + '/') }",
-                        str(prefix), str(tree.resolve())], env=env, timeout=20, check=True)
+        # Ruby 依据 rbconfig.rb 的实际位置计算 prefix。DESTDIR 树和恢复前的归档都应指向试运行目录。
+        ruby_command(f"Ruby 校验（{tree}）", [
+            tree / "bin/ruby", "--disable-gems", "-rpsych", "-rrbconfig", "-e",
+            "root=ARGV.fetch(0); prefix=RbConfig::CONFIG.fetch('prefix'); "
+            "abort \"RbConfig prefix=#{prefix}, expected #{root}\" unless File.realpath(prefix) == root; "
+            "%w[psych rbconfig].each { |m| "
+            "f=$LOADED_FEATURES.find { |p| p.end_with?('/'+m+'.rb') }; "
+            "abort \"#{m} loaded from #{f.inspect}, expected #{root}\" "
+            "unless f && File.realpath(f).start_with?(root + '/') }; "
+            "abort 'Psych YAML round trip failed' unless Psych.safe_load(Psych.dump([1])) == [1]",
+            str(tree.resolve())], env=env, timeout=20)
         return
     raise ValueError("缺少 Ruby 标准库")
 
 
 def ruby_restore(build, prefix, inputs):
+    started = time.monotonic()
     marker = build / ".tr-ruby-restored"
     marker.unlink(missing_ok=True)
     archive = BASE / "ruby"
     if not key("ruby") or not (archive / "manifest.json").is_file():
+        log("Ruby Host：无可用归档，执行上游源码编译。")
         return False
     manifest = json.loads((archive / "manifest.json").read_text())
     tree = archive / "tree"
     if manifest != [key("ruby"), inputs, tree_manifest(tree, "ruby")]:
         raise ValueError("Ruby 安装树指纹或完整性不匹配")
     # 上游 Host stamp 串行化本机型的安装。安装前先在隔离目录验证解释器和 Psych。
-    ruby_smoke(tree, prefix)
+    ruby_smoke(tree)
     (prefix / "bin/rake").unlink(missing_ok=True)
     subprocess.run(["cp", "-a", str(tree) + "/.", str(prefix)], check=True)
+    ruby_smoke(prefix)
     marker.touch()
     (TEMP / "ruby-cache-active").write_text(json.dumps([str(build), str(prefix)]))
-    log("Ruby Host：已安装经校验的归档，跳过源码编译。")
+    log(f"Ruby Host：已安装经校验的归档，跳过源码编译，耗时 {time.monotonic()-started:.1f}s。")
     return True
 
 
 def ruby_collect(prefix, inputs, command):
+    started = time.monotonic()
+    log("Ruby Host：上游安装成功，开始 DESTDIR 隔离收集。")
     archive = BASE / "ruby"
     archive.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=archive.parent) as directory:
         candidate = Path(directory) / "archive"
         candidate.mkdir()
         dest = Path(directory) / "dest"
-        subprocess.run([*command, f"DESTDIR={dest}"], check=True, close_fds=False)
+        ruby_command("Ruby Host 隔离安装", [*command, f"DESTDIR={dest}"])
         tree = dest / str(prefix).lstrip("/")
-        ruby_smoke(tree, prefix)
+        ruby_smoke(tree)
         checksum = tree_manifest(tree, "ruby")
         tree.rename(candidate / "tree")
         (candidate / "manifest.json").write_text(json.dumps([key("ruby"), inputs, checksum]))
         candidate.rename(archive)
-    log("Ruby Host：已收集并验证独立安装树。")
+    log(f"Ruby Host：已收集并验证独立安装树，耗时 {time.monotonic()-started:.1f}s。")
     output("ruby_build_ready", "true")
 
 
@@ -321,9 +348,11 @@ def main(action, args):
         return cargo(args)
     elif action == "report":
         events = TEMP / "package-build-cache-events"
+        report = events.read_text(encoding="utf-8") if events.exists() else "本轮没有调用增强缓存的配方。"
+        print(report)
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
             print("### Rust/Cargo 与 Ruby Host 缓存\n", file=file)
-            print(events.read_text(encoding="utf-8") if events.exists() else "本轮没有调用增强缓存的配方。", file=file)
+            print(report, file=file)
     return 0
 
 

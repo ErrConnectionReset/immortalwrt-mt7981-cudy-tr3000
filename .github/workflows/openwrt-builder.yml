@@ -1096,6 +1096,7 @@ jobs:
           key: ${{ steps.package_build_keys.outputs.cargo }}
 
       - name: 💾 Save Ruby Host cache
+        id: save_ruby_build
         if: steps.compile.outputs.status == 'success' && steps.compile.outputs.package_build_fallback != 'true' && steps.compile.outputs.ruby_build_ready == 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
@@ -1106,7 +1107,11 @@ jobs:
       - name: 📊 Report Cargo and Ruby Host caches
         if: always() && (steps.package_build_keys.outputs.cargo != '' || steps.package_build_keys.outputs.ruby != '')
         continue-on-error: true
-        run: python3 .github/package-build-cache.py report
+        env:
+          RUBY_SAVE: ${{ steps.save_ruby_build.outcome }}
+        run: |
+          python3 .github/package-build-cache.py report
+          echo "Ruby Host 保存步骤结果：$RUBY_SAVE。远端写入见保存步骤日志。" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: 💾 Save tools stage
         id: save_stage_tools
