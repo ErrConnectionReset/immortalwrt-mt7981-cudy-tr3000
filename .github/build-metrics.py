@@ -48,7 +48,7 @@ def ranking(rows, title):
     return "\n".join(lines)
 
 
-def packages(path):
+def packages(path, tools_restored=False):
     rows = []
     if path.exists():
         for line in path.read_text(errors="replace").splitlines():
@@ -58,10 +58,12 @@ def packages(path):
                 rows.append((float(wall), task, float(cpu), code))
     # 保留软件包总榜。Host 是其子集，tools 单列，不能跨榜累加。
     packages = [r for r in rows if r[1].startswith("package/")]
+    tools = [r for r in rows if r[1].startswith("tools/")]
     return "\n\n".join([
         ranking(packages, "软件包"),
         ranking([r for r in packages if r[1].endswith("/host-compile")], "软件包主机工具（Host）"),
-        ranking([r for r in rows if r[1].startswith("tools/")], "主机工具（tools）"),
+        "主机工具（tools）阶段已从缓存恢复，本轮无独立编译任务。"
+        if tools_restored and not tools else ranking(tools, "主机工具（tools）"),
     ])
 
 
@@ -168,7 +170,7 @@ def main():
 
 {timeline}
 
-{packages(path.parent / f"package-times-{device}.tsv")}
+{packages(path.parent / f"package-times-{device}.tsv", os.getenv("TR_TOOLS_RESTORED") == "1")}
 """
     print(report)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:

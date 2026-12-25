@@ -15,6 +15,7 @@ class BuildMetricsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             log = Path(temp) / "times.tsv"
             self.assertIn("无可用", metrics["packages"](log))
+            self.assertIn("阶段已从缓存恢复", metrics["packages"](log, tools_restored=True))
             log.write_text("package/a/compile\t5.00\t8.00\t0\ninvalid\n"
                            "package/b/host-compile\t120.00\t204.00\t1\n")
             report = metrics["packages"](log)

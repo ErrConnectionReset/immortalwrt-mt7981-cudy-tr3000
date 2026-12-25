@@ -18,6 +18,7 @@ class HostCacheTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.env = dict(os.environ, GITHUB_WORKSPACE=str(ROOT), GO_HOST_CACHE=tmp.name + "/cache",
+                        RUNNER_TEMP=tmp.name, TR_GO_BUILD_CACHE=tmp.name + "/go-build",
                         GITHUB_OUTPUT="outputs", GITHUB_STEP_SUMMARY="report", TR_GO_KEY="test")
 
     def cmd(self, *args):

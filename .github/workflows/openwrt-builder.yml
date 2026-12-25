@@ -331,7 +331,7 @@ jobs:
           {
             echo "### 💽 自适应磁盘清理"
             echo
-            awk -v b="$before" -v a="$after" -v t="$target" 'BEGIN {printf "- 清理前 %.2f GiB → 清理后 %.2f GiB，净释放 %.2f GiB，规划目标 %d GiB。\n", b/2^30,a/2^30,(a-b)/2^30,t}'
+            awk -v b="$before" -v a="$after" -v t="$target" 'BEGIN {d=(a-b)/2^30; if (d > -0.005 && d < 0.005) d=0; printf "- 清理前 %.2f GiB → 清理后 %.2f GiB，净释放 %.2f GiB，规划目标 %d GiB。\n", b/2^30,a/2^30,d,t}'
             echo "- 分级清理：常规 ${{ steps.disk_plan.outputs.cleanup }}，额外 ${{ steps.disk_after_light.outputs.cleanup == 'true' }}。"
             echo
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -455,8 +455,7 @@ jobs:
           $GITHUB_WORKSPACE/$DIY_P1_SH
           diy1=$((SECONDS - started))
           started=$SECONDS
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          python3 "$GITHUB_WORKSPACE/.github/prepare-feeds.py"
           feeds=$((SECONDS - started))
           started=$SECONDS
           chmod +x $GITHUB_WORKSPACE/$DIY_P2_SH
@@ -650,6 +649,30 @@ jobs:
           path: ${{ runner.temp }}/openwrt-stage-cache/toolchain
           key: ${{ steps.stage_keys.outputs.toolchain }}
 
+      - name: 🔑 Prepare Cargo and Ruby Host cache keys
+        id: package_build_keys
+        continue-on-error: true
+        working-directory: /workdir/openwrt
+        run: python3 "$GITHUB_WORKSPACE/.github/package-build-cache.py" prepare
+
+      - name: 📦 Restore Cargo build cache
+        id: cargo_build
+        if: steps.package_build_keys.outputs.cargo != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-package-build-cache/cargo
+          key: ${{ steps.package_build_keys.outputs.cargo }}
+
+      - name: 📦 Restore Ruby Host cache
+        id: ruby_build
+        if: steps.package_build_keys.outputs.ruby != ''
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-package-build-cache/ruby
+          key: ${{ steps.package_build_keys.outputs.ruby }}
+
       - name: 🔨 Multi-Device Compilation Loop
         id: compile
         env:
@@ -673,6 +696,10 @@ jobs:
           TR_STAGE_TOOLCHAIN_KEY: ${{ steps.stage_keys.outputs.toolchain }}
           TR_STAGE_TOOLS_HIT: ${{ steps.stage_tools.outputs.cache-hit }}
           TR_STAGE_TOOLCHAIN_HIT: ${{ steps.stage_toolchain.outputs.cache-hit }}
+          TR_CARGO_BUILD_KEY: ${{ steps.package_build_keys.outputs.cargo }}
+          TR_CARGO_BUILD_HIT: ${{ steps.cargo_build.outputs.cache-hit }}
+          TR_RUBY_BUILD_KEY: ${{ steps.package_build_keys.outputs.ruby }}
+          TR_RUBY_BUILD_HIT: ${{ steps.ruby_build.outputs.cache-hit }}
         run: |
           # 1. 确定编译列表
           if [ "${DEVICE_INPUT}" = "all" ]; then
@@ -689,6 +716,7 @@ jobs:
           metrics="$GITHUB_WORKSPACE/.github/build-metrics.py"
           host_cache="$GITHUB_WORKSPACE/.github/host-cache.py"
           stage_cache="$GITHUB_WORKSPACE/.github/stage-cache.py"
+          package_build_cache="$GITHUB_WORKSPACE/.github/package-build-cache.py"
           # 仅用当前 Runner 的临时目录记录数据。多机型共用采样进程，不跨 Workflow 共享。
           disk_metrics="$GITHUB_WORKSPACE/.github/disk-metrics.py"
           disk_phase="$RUNNER_TEMP/disk-phase"
@@ -710,8 +738,13 @@ jobs:
               python3 "$stage_cache" finish || echo "::warning::Stage cache cleanup unavailable"
               cp -p "$RUNNER_TEMP/stage-subdir.original" include/subdir.mk || true
             fi
+            python3 "$package_build_cache" reset || true
           }
           trap finish_metrics EXIT
+          # 缓存接入仅改变实际选中或被依赖拉入的编译配方。
+          if [ -n "$TR_CARGO_BUILD_KEY$TR_RUBY_BUILD_KEY" ]; then
+            python3 "$package_build_cache" instrument || echo "::warning::Package build cache unavailable"
+          fi
           if [ -n "$TR_STAGE_TOOLS_KEY$TR_STAGE_TOOLCHAIN_KEY" ]; then
             python3 "$stage_cache" instrument || echo "::warning::Stage cache unavailable"
             if [ -f "$RUNNER_TEMP/stage-subdir.original" ]; then
@@ -752,7 +785,9 @@ jobs:
             cp -f $GITHUB_WORKSPACE/$CONFIG .config
             
             # 4. 刷新配置并下载
+            started=$SECONDS
             make defconfig
+            echo "- $DEV 配置解析（含软件包依赖扫描）耗时 $((SECONDS - started))s。" >> "$GITHUB_STEP_SUMMARY"
             # 只在实际启用 dufs 且架构配置一致时使用缓存。共享目录的增量判断仍由 make 管理。
             export TR_RUST_DEVICE="$DEV"
             unset TR_RUST_ACTIVE
@@ -761,8 +796,7 @@ jobs:
             fi
             python3 "$metrics" start || echo "::warning::Cannot snapshot build cache"
             started=$SECONDS
-            echo "⬇️ $DEV 开始预下载源码"
-            make download -j$(nproc)
+            bash "$GITHUB_WORKSPACE/.github/predownload.sh" "$DEV"
             download_time=$((SECONDS - started))
             echo "✅ $DEV 预下载完成（${download_time}s），开始编译固件"
             # 区分本轮新生成的清单和共享目录内已有的驱动记录。
@@ -813,13 +847,20 @@ jobs:
                 echo "host_fallback=true" >> "$GITHUB_OUTPUT"
               fi
               started=$SECONDS
+              python3 "$package_build_cache" fallback
+              echo "package_build_fallback=true" >> "$GITHUB_OUTPUT"
               make -j1 V=s || build_status=failed
               retry_time=$((SECONDS - started))
             fi
 
+            # 只标记当前机型实际恢复的 tools。后续机型由上游做增量判断。
+            tools_restored=0
+            if [ "${TR_STAGE_ACTIVE:-}" = 1 ] && [ -f "$RUNNER_TEMP/stage-tools-restored" ]; then
+              tools_restored=1
+            fi
             unset TR_PACKAGE_TIMES TR_HOST_ACTIVE TR_STAGE_ACTIVE
             # 单线程兜底失败时也先记录耗时，再按原逻辑终止构建。
-            python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
+            TR_TOOLS_RESTORED="$tools_restored" python3 "$metrics" finish "$DEV" "$download_time" "$parallel_time" "$retry_time" "$build_status" \
               || echo "::warning::Cannot report build metrics for $DEV"
             [ "$build_status" = success ] || exit 1
 
@@ -1046,6 +1087,27 @@ jobs:
           echo "status=success" >> $GITHUB_OUTPUT
 
       # 整轮成功才发布新归档。并发 Runner 各自隔离，缓存写入竞争不阻断固件发布。
+      - name: 💾 Save Cargo build cache
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.package_build_fallback != 'true' && steps.compile.outputs.cargo_build_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-package-build-cache/cargo
+          key: ${{ steps.package_build_keys.outputs.cargo }}
+
+      - name: 💾 Save Ruby Host cache
+        if: steps.compile.outputs.status == 'success' && steps.compile.outputs.package_build_fallback != 'true' && steps.compile.outputs.ruby_build_ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/openwrt-package-build-cache/ruby
+          key: ${{ steps.package_build_keys.outputs.ruby }}
+
+      - name: 📊 Report Cargo and Ruby Host caches
+        if: always() && (steps.package_build_keys.outputs.cargo != '' || steps.package_build_keys.outputs.ruby != '')
+        continue-on-error: true
+        run: python3 .github/package-build-cache.py report
+
       - name: 💾 Save tools stage
         id: save_stage_tools
         if: steps.compile.outputs.status == 'success' && steps.compile.outputs.stage_fallback != 'true' && steps.compile.outputs.tools_ready == 'true'
